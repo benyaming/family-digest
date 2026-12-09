@@ -139,8 +139,16 @@ export class WhatsApp {
     if (cached && validVersion(cached.version) && Date.now() - cached.at < VERSION_TTL_MS) return { version: cached.version, source: 'cached' };
     const working = store.get<WAVersion | null>('wa:workingVersion', null);
     let result: { version?: unknown; isLatest?: boolean; error?: unknown };
-    try { result = await this.fetchVersion(AbortSignal.timeout(this.versionTimeoutMs)); }
+    // A plain timer, not AbortSignal.timeout(): that one is unref'd and so does not bound the
+    // wait on its own, and racing it also bounds a lookup that ignores the abort.
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { const error = new Error('version lookup timed out'); controller.abort(error); reject(error); }, this.versionTimeoutMs);
+    });
+    try { result = await Promise.race([this.fetchVersion(controller.signal), deadline]); }
     catch (error) { result = { isLatest: false, error }; }
+    finally { clearTimeout(timer); }
     if (!isCurrent()) return null;
     if (result.isLatest === true && validVersion(result.version)) {
       store.set('wa:version', { version: result.version, at: Date.now() });
