@@ -30,7 +30,7 @@ export function buildApi(service: FamilyService, token: string, whatsapp?: Whats
     return reply.code(503).send({ error: 'Request could not be completed. Check configuration, group name, period, and service status.' });
   });
   app.get('/healthz', async () => ({ status: 'ok' }));
-  app.get('/status', async () => ({ ...service.store.stats(), whatsapp: service.store.get('wa:status', 'disabled'),
+  app.get('/status', async () => ({ ...service.store.stats(), whatsapp: service.store.get('wa:status', 'disabled'), lastError: service.store.get('wa:lastError', null),
     modelConfigured: service.store.get('model:configured', false), telegramConfigured: service.store.get('telegram:configured', false),
     lastConnected: service.store.get('wa:lastConnected', null), workerError: service.store.get('worker:error', null),
     telegramError: service.store.get('telegram:pollError', null),

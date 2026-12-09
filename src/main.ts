@@ -19,7 +19,7 @@ const store = new Store(join(env.dataDir, 'family.sqlite'));
 store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
 const service = new FamilyService(store, config, new JsonModel(env), env.telegramChats);
-const whatsapp = new WhatsApp(service);
+const whatsapp = new WhatsApp(service, log.child({ component: 'whatsapp' }));
 const telegram = new Telegram(service, env, fetch, whatsapp), scheduler = new Scheduler(service);
 const api = buildApi(service, env.apiToken, whatsapp);
 whatsapp.onConnected = () => track(telegram.announceLinked());

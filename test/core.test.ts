@@ -7,6 +7,7 @@ import { Store } from '../src/db.js';
 import { chunkMessages, isQuiet } from '../src/service.js';
 import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
+import { DEFAULT_CONNECTION_CONFIG } from '@whiskeysockets/baileys';
 import { extractText, sqliteAuth, readOnlySocket, WhatsAppWriteBlocked, WhatsApp } from '../src/whatsapp.js';
 import { setup, fixture, now, group, analysis } from './helpers.js';
 
@@ -320,6 +321,172 @@ test('closing a WhatsApp session disowns it, so it cannot reconnect into the nex
   assert.equal((whatsapp as any).socket, undefined, 'the old socket is no longer ours');
   assert.equal(ended, 1, 'and it was still asked to close');
   assert.equal((whatsapp as any).qr, undefined);
+  store.close();
+});
+function connectable() {
+  const { service, store } = setup();
+  const whatsapp = new WhatsApp(service);
+  const sockets: { handlers: Record<string, (update: any) => void>; config: any }[] = [];
+  (whatsapp as any).createSocket = (config: any) => {
+    const handlers: Record<string, (update: any) => void> = {};
+    sockets.push({ handlers, config });
+    return { ws: { isOpen: false }, ev: { on: (name: string, fn: (update: any) => void) => { handlers[name] = fn; } }, end: () => {}, authState: { creds: {} } };
+  };
+  return { whatsapp, store, sockets };
+}
+function deferred() {
+  let release!: (value: unknown) => void;
+  const promise = new Promise(resolve => { release = resolve; });
+  return { promise, release };
+}
+const closed405 = { connection: 'close', lastDisconnect: { error: { message: 'Connection Failure', output: { statusCode: 405 } } } };
+test('the current WhatsApp web version is used and cached for the next attempt', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  let lookups = 0;
+  (whatsapp as any).fetchVersion = async () => { lookups++; return { version: [2, 3000, 999], isLatest: true }; };
+  await whatsapp.connect();
+  assert.deepEqual(sockets[0]!.config.version, [2, 3000, 999]);
+  assert.deepEqual(store.get<any>('wa:version', null).version, [2, 3000, 999]);
+  await whatsapp.connect();
+  assert.equal(lookups, 1, 'the second attempt reuses the cached version');
+  whatsapp.stop();
+  store.close();
+});
+test('a 405 keeps the saved session and makes the next attempt ask for the version again', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  let lookups = 0;
+  (whatsapp as any).fetchVersion = async () => { lookups++; return { version: [2, 3000, 999], isLatest: true }; };
+  sqliteAuth(store);
+  store.db.prepare('INSERT INTO wa_auth VALUES(?,?)').run('creds', '{}');
+  await whatsapp.connect();
+  sockets[0]!.handlers['connection.update']!(closed405);
+  assert.equal(store.get('wa:status', ''), 'reconnecting');
+  assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM wa_auth').get() as any).n, 1);
+  assert.equal(store.get('wa:version', 'unset'), null);
+  assert.equal(store.get<any>('wa:lastError', null).code, 405);
+  clearTimeout((whatsapp as any).timer);
+  await whatsapp.connect();
+  assert.equal(lookups, 2, 'the refused version is looked up again');
+  whatsapp.stop();
+  store.close();
+});
+test('a failed version lookup falls back to the higher of the last working and the bundled version', async () => {
+  const failing = async () => ({ version: [2, 3000, 1], isLatest: false, error: new Error('x') });
+  {
+    const { whatsapp, store, sockets } = connectable();
+    store.set('wa:workingVersion', [2, 3000, 2000000000]);
+    (whatsapp as any).fetchVersion = failing;
+    await whatsapp.connect();
+    assert.deepEqual(sockets[0]!.config.version, [2, 3000, 2000000000]);
+    whatsapp.stop(); store.close();
+  }
+  {
+    const { whatsapp, store, sockets } = connectable();
+    (whatsapp as any).fetchVersion = failing;
+    await whatsapp.connect();
+    assert.deepEqual(sockets[0]!.config.version, DEFAULT_CONNECTION_CONFIG.version);
+    whatsapp.stop(); store.close();
+  }
+  {
+    const { whatsapp, store, sockets } = connectable();
+    (whatsapp as any).versionTimeoutMs = 50;
+    (whatsapp as any).fetchVersion = (signal: AbortSignal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
+    await whatsapp.connect();
+    assert.deepEqual(sockets[0]!.config.version, DEFAULT_CONNECTION_CONFIG.version, 'a lookup that hangs is abandoned');
+    whatsapp.stop(); store.close();
+  }
+});
+test('stopping during the version lookup leaves no socket behind', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  const lookup = deferred();
+  (whatsapp as any).fetchVersion = () => lookup.promise;
+  const pending = whatsapp.connect();
+  // What unlink() does to the flags.
+  whatsapp.stop();
+  (whatsapp as any).stopping = false;
+  lookup.release({ version: [2, 3000, 999], isLatest: true });
+  await pending;
+  assert.equal(sockets.length, 0);
+  assert.equal((whatsapp as any).socket, undefined);
+  assert.equal(store.get('wa:version', 'unset'), 'unset', 'a superseded lookup caches nothing');
+  store.close();
+});
+test('a lookup that settles after shutdown closed the store resolves quietly', async () => {
+  for (const outcome of [{ version: [2, 3000, 999], isLatest: true }, { version: [2, 3000, 1], isLatest: false, error: new Error('x') }]) {
+    const { whatsapp, store, sockets } = connectable();
+    const lookup = deferred();
+    (whatsapp as any).fetchVersion = () => lookup.promise;
+    const pending = whatsapp.connect();
+    whatsapp.stop();
+    store.close();
+    lookup.release(outcome);
+    await pending;
+    assert.equal(sockets.length, 0);
+  }
+});
+test('a reconnect timer whose lookup settles after shutdown raises no unhandled rejection', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', listener);
+  try {
+    (whatsapp as any).fetchVersion = async () => ({ version: [2, 3000, 999], isLatest: true });
+    await whatsapp.connect();
+    sockets[0]!.handlers['connection.update']!(closed405);
+    const lookup = deferred();
+    (whatsapp as any).fetchVersion = () => lookup.promise;
+    await new Promise(resolve => setTimeout(resolve, 1600));
+    whatsapp.stop();
+    store.close();
+    lookup.release({ version: [2, 3000, 999], isLatest: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, []);
+    assert.equal(sockets.length, 1);
+  } finally { process.off('unhandledRejection', listener); }
+});
+test('of two overlapping connection attempts only the newer one builds a socket, whichever lookup settles first', async () => {
+  for (const newerFirst of [false, true]) {
+    const { whatsapp, store, sockets } = connectable();
+    const older = deferred(), newer = deferred();
+    const lookups = [older, newer];
+    (whatsapp as any).fetchVersion = () => lookups.shift()!.promise;
+    const first = whatsapp.connect();
+    const second = whatsapp.connect();
+    const settle = newerFirst
+      ? [() => newer.release({ version: [2, 3000, 222], isLatest: true }), () => older.release({ version: [2, 3000, 111], isLatest: true })]
+      : [() => older.release({ version: [2, 3000, 111], isLatest: true }), () => newer.release({ version: [2, 3000, 222], isLatest: true })];
+    for (const step of settle) { step(); await new Promise(resolve => setImmediate(resolve)); }
+    await Promise.all([first, second]);
+    assert.equal(sockets.length, 1);
+    assert.deepEqual(sockets[0]!.config.version, [2, 3000, 222]);
+    whatsapp.stop();
+    store.close();
+  }
+});
+test('events from a replaced socket change neither the status nor the last error', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  (whatsapp as any).fetchVersion = async () => ({ version: [2, 3000, 999], isLatest: true });
+  await whatsapp.connect();
+  await whatsapp.connect();
+  assert.equal(sockets.length, 2);
+  const status = store.get('wa:status', '');
+  sockets[0]!.handlers['connection.update']!({ connection: 'open' });
+  sockets[0]!.handlers['connection.update']!(closed405);
+  assert.equal(store.get('wa:status', ''), status);
+  assert.equal(store.get('wa:lastError', 'unset'), 'unset');
+  assert.equal(store.get('wa:workingVersion', 'unset'), 'unset');
+  whatsapp.stop();
+  store.close();
+});
+test('opening a connection records the working version and clears the last error', async () => {
+  const { whatsapp, store, sockets } = connectable();
+  store.set('wa:lastError', { code: 405, message: 'Connection Failure', at: 'x' });
+  (whatsapp as any).fetchVersion = async () => ({ version: [2, 3000, 999], isLatest: true });
+  await whatsapp.connect();
+  sockets[0]!.handlers['connection.update']!({ connection: 'open' });
+  assert.deepEqual(store.get('wa:workingVersion', null), [2, 3000, 999]);
+  assert.equal(store.get('wa:lastError', 'unset'), null);
+  whatsapp.stop();
   store.close();
 });
 test('an ambiguous child name is refused rather than resolved by storage order', () => {
