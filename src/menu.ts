@@ -268,7 +268,9 @@ export class Menu {
     const attention: Record<string, string> = { '401': '⚠️ устройство отвязано — подключите заново',
       '440': '⚠️ сессия занята другим устройством — подключите заново', '500': '⚠️ сессия повреждена — подключите заново' };
     const label = wa.startsWith('needs_attention') ? (attention[wa.split(':')[1] ?? ''] || '⚠️ требуется переподключение') : (labels[wa] || wa);
-    return screen(`Состояние\n\nWhatsApp: ${label}\nСообщений: ${stats.messages}\nЖдут анализа: ${stats.pendingAnalysis}\nЖдут отправки: ${stats.pendingDelivery}\nОшибка фоновых задач: ${this.store.get('worker:error', 'нет') || 'нет'}`, [
+    const lastError = wa === 'connected' ? null : this.store.get<{ code: number | null; message: string } | null>('wa:lastError', null);
+    const errorLine = lastError ? `\nПоследняя ошибка: ${lastError.code ?? '—'} ${lastError.message}` : '';
+    return screen(`Состояние\n\nWhatsApp: ${label}${errorLine}\nСообщений: ${stats.messages}\nЖдут анализа: ${stats.pendingAnalysis}\nЖдут отправки: ${stats.pendingDelivery}\nОшибка фоновых задач: ${this.store.get('worker:error', 'нет') || 'нет'}`, [
       ...(wa === 'connected' ? [] : [[{ text: wa.startsWith('needs_attention') ? '🔗 Подключить заново' : '🔗 Подключить WhatsApp', callback_data: 'link' }]]),
       ...(wa === 'disabled' ? [] : [[{ text: '🔌 Отвязать WhatsApp', callback_data: 'unlink' }]]),
       [back('home')],

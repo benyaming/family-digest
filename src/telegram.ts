@@ -279,7 +279,11 @@ export class Telegram {
       case '/confirm': return this.menu.confirmFacts(chatId).text;
       case '/forget': return store.forget(args) ? 'Факт удалён.' : 'Такой ключ не найден.';
       case '/topics': return service.topics(args).map(t => `${new Date(Number(t.createdAt)).toISOString().slice(0, 10)} · ${t.overview}`).join('\n\n') || 'Сохранённых обсуждений пока нет. Запросите сводку.';
-      case '/status': return `WhatsApp: ${store.get('wa:status', 'disabled')}\nСообщений: ${store.stats().messages}\nВ очереди анализа: ${store.stats().pendingAnalysis}\nВ очереди Telegram: ${store.stats().pendingDelivery}\nСбоев доставки: ${store.stats().deliveryFailures}\nЧасовой пояс: ${service.config.timezone}\nРасписание: ${service.config.digests.map(d => `${d.name}: ${d.cron}`).join('; ')}\nПоследний успешный анализ: ${store.get('worker:lastSuccess', 'ещё не выполнялся')}\nОшибка фоновых задач: ${store.get('worker:error', 'нет')}`;
+      case '/status': {
+        const wa = store.get<string>('wa:status', 'disabled');
+        const lastError = wa === 'connected' ? null : store.get<{ code: number | null; message: string } | null>('wa:lastError', null);
+        return `WhatsApp: ${wa}${lastError ? `\nПоследняя ошибка: ${lastError.code ?? '—'} ${lastError.message}` : ''}\nСообщений: ${store.stats().messages}\nВ очереди анализа: ${store.stats().pendingAnalysis}\nВ очереди Telegram: ${store.stats().pendingDelivery}\nСбоев доставки: ${store.stats().deliveryFailures}\nЧасовой пояс: ${service.config.timezone}\nРасписание: ${service.config.digests.map(d => `${d.name}: ${d.cron}`).join('; ')}\nПоследний успешный анализ: ${store.get('worker:lastSuccess', 'ещё не выполнялся')}\nОшибка фоновых задач: ${store.get('worker:error', 'нет')}`;
+      }
       case '/ask': return args ? (await service.ask(args)).text : 'Например: /ask Что нужно принести завтра?';
       default: return raw.startsWith('/') ? 'Неизвестная команда. /help' : (await service.ask(text)).text;
     }

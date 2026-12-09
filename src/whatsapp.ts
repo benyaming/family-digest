@@ -1,6 +1,7 @@
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, normalizeMessageContent, proto,
+import makeWASocket, { BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, fetchLatestWaWebVersion, initAuthCreds, normalizeMessageContent, proto,
   type AuthenticationState, type SignalDataTypeMap, type WAMessage, type WAMessageKey, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
+import type { Logger } from 'pino';
 import type { Store } from './db.js';
 import type { FamilyService } from './service.js';
 
@@ -105,14 +106,59 @@ export function extractText(content?: proto.IMessage | null): { text: string; ki
   return; // Ignore reactions, stickers, receipts and protocol noise.
 }
 
+type WAVersion = [number, number, number];
+const VERSION_TTL_MS = 6 * 3600000;
+const higherVersion = (a: WAVersion, b: WAVersion): WAVersion => {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]! ? a : b;
+  return a;
+};
+const validVersion = (v: unknown): v is WAVersion => Array.isArray(v) && v.length === 3 && v.every(n => typeof n === 'number' && Number.isFinite(n) && n > 0);
+
 export class WhatsApp {
   private socket?: WASocket;
   private timer?: NodeJS.Timeout;
   private stopping = false;
   private reconnects = 0;
+  private attempt = 0;
   private qr?: { value: string; at: number };
   onConnected?: () => void;
-  constructor(private service: FamilyService) {}
+  // Test seams.
+  fetchVersion = (signal: AbortSignal) => fetchLatestWaWebVersion({ signal });
+  createSocket = (config: Parameters<typeof makeWASocket>[0]) => makeWASocket(config);
+  versionTimeoutMs = 5000;
+  constructor(private service: FamilyService, private log: Logger = pino({ level: 'silent' })) {}
+  // WhatsApp retires web client versions and then refuses the old one with a 405 before any QR
+  // or login, which is how rc14's bundled version was refused from about 2026-12-01. The current
+  // version is asked from web.whatsapp.com and briefly cached, with the last version a
+  // connection opened with as the fallback. The store is read before the wait and not touched
+  // after it unless the attempt is still current: a superseded or stopped attempt may outlive a
+  // closed store.
+  async resolveVersion(isCurrent: () => boolean = () => true): Promise<{ version: WAVersion; source: 'cached' | 'latest' | 'fallback' } | null> {
+    const store = this.service.store;
+    const cached = store.get<{ version: WAVersion; at: number } | null>('wa:version', null);
+    if (cached && validVersion(cached.version) && Date.now() - cached.at < VERSION_TTL_MS) return { version: cached.version, source: 'cached' };
+    const working = store.get<WAVersion | null>('wa:workingVersion', null);
+    let result: { version?: unknown; isLatest?: boolean; error?: unknown };
+    // A plain timer, not AbortSignal.timeout(): that one is unref'd and so does not bound the
+    // wait on its own, and racing it also bounds a lookup that ignores the abort.
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { const error = new Error('version lookup timed out'); controller.abort(error); reject(error); }, this.versionTimeoutMs);
+    });
+    try { result = await Promise.race([this.fetchVersion(controller.signal), deadline]); }
+    catch (error) { result = { isLatest: false, error }; }
+    finally { clearTimeout(timer); }
+    if (!isCurrent()) return null;
+    if (result.isLatest === true && validVersion(result.version)) {
+      store.set('wa:version', { version: result.version, at: Date.now() });
+      return { version: result.version, source: 'latest' };
+    }
+    const error = result.error as { message?: unknown } | undefined;
+    this.log.warn({ error: String(error?.message ?? error ?? 'unknown').slice(0, 200) }, 'WhatsApp web version lookup failed');
+    const bundled = DEFAULT_CONNECTION_CONFIG.version as WAVersion;
+    return { version: validVersion(working) ? higherVersion(working, bundled) : bundled, source: 'fallback' };
+  }
   pairing() { return this.qr && Date.now() - this.qr.at < 60000 ? this.qr.value : null; }
   enabled() { return this.service.store.get('wa:enabled', false); }
   // Asking WhatsApp when the list is actually read: a group joined since linking would
@@ -242,6 +288,7 @@ export class WhatsApp {
   }
   stop() {
     this.stopping = true;
+    this.attempt++;
     clearTimeout(this.timer);
     const socket = this.socket;
     // Disown it before closing. end() waits on the peer — up to the ws library's 30s backstop —
@@ -306,11 +353,9 @@ export class WhatsApp {
     this.service.store.db.prepare('UPDATE messages SET text=?,analyzed=?,revision=revision+1 WHERE chat_id=? AND external_id=? AND text<>?')
       .run(text, +deleted, chatId, externalId, text);
   }
-  private connecting = false;
   async connect() {
-    if (this.stopping || this.connecting) return;
-    this.connecting = true;
-    try {
+    if (this.stopping) return;
+    const attempt = ++this.attempt;
     // Whatever is here is being replaced: end it and disown it before another is built, or
     // two live sockets share one auth store and a reconnect armed by the old one survives
     // into the new session. Every handler is guarded by `socket !== this.socket`, which only
@@ -320,9 +365,15 @@ export class WhatsApp {
     this.socket = undefined;
     previous?.end(undefined);
     this.status('connecting');
+    const resolved = await this.resolveVersion(() => !this.stopping && attempt === this.attempt);
+    // stop(), unlink() or a newer connect() may have run during the lookup, and unlink() resets
+    // `stopping`, so only the generation tells a superseded attempt apart.
+    if (!resolved || this.stopping || attempt !== this.attempt) return;
+    const { version, source } = resolved;
     const auth = sqliteAuth(this.service.store);
+    this.log.info({ version: version.join('.'), source }, 'WhatsApp connecting');
     // markOnlineOnConnect keeps the account from appearing online because of this app.
-    const socket = readOnlySocket(makeWASocket({ auth: auth.state, logger: pino({ level: 'silent' }),
+    const socket = readOnlySocket(this.createSocket({ version, auth: auth.state, logger: pino({ level: 'silent' }),
       markOnlineOnConnect: false, syncFullHistory: true, shouldSyncHistoryMessage: () => true,
       getMessage: async () => undefined,
     }));
@@ -352,21 +403,36 @@ export class WhatsApp {
       if (update.connection === 'open') {
         this.qr = undefined; this.reconnects = 0; this.status('connected');
         this.service.store.set('wa:lastConnected', new Date().toISOString());
+        this.service.store.set('wa:workingVersion', version);
+        this.service.store.set('wa:lastError', null);
+        this.log.info({ version: version.join('.') }, 'WhatsApp connected');
         void this.refreshGroups().then(() => { if (!this.stopping) this.onConnected?.(); });
       }
       if (update.connection === 'close') {
         this.qr = undefined;
-        const error = update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined;
+        const error = update.lastDisconnect?.error as { message?: string; output?: { statusCode?: number } } | undefined;
         const code = error?.output?.statusCode;
+        const message = String(error?.message ?? 'unknown').slice(0, 200);
+        this.service.store.set('wa:lastError', { code: code ?? null, message, at: new Date().toISOString() });
+        // WhatsApp answered 405 when it refused rc14's retired version; drop the cached lookup so the next attempt asks again.
+        if (code === 405) this.service.store.set('wa:version', null);
         if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced || code === DisconnectReason.badSession) {
+          this.log.warn({ code, message }, 'WhatsApp session needs attention');
           this.status(`needs_attention:${code}`); return;
         }
         this.status('reconnecting');
         const wait = Math.min(60000, 1500 * 2 ** Math.min(this.reconnects++, 5));
+        this.log.warn({ code, message, retryInMs: wait, attempt: this.reconnects }, 'WhatsApp connection closed; retrying');
         clearTimeout(this.timer);
-        this.timer = setTimeout(() => { void this.connect().catch(() => this.status('connection_failed')); }, wait);
+        this.timer = setTimeout(() => {
+          void this.connect().catch((failure: unknown) => {
+            // After stop() the store may already be closed.
+            if (this.stopping) return;
+            this.status('connection_failed');
+            this.log.warn({ error: String((failure as { message?: unknown })?.message ?? failure).slice(0, 200) }, 'WhatsApp reconnect failed');
+          });
+        }, wait);
       }
     });
-    } finally { this.connecting = false; }
   }
 }
