@@ -15,6 +15,48 @@ export function validateSources(ids: string[], messages: Message[]) {
   if (ids.some(id => !valid.has(id))) throw new Error('Model returned an unknown source ID');
 }
 
+// The largest reply the schemas accept is an analysis: 40 findings of at most ~2.9k characters
+// (title, detail, event key, 30 twenty-character source ids) and 15 memories of ~2k, about 150k
+// characters. Even with every character escaped as \uXXXX in the provider's envelope that is
+// under 1 MB. 2 MiB leaves room for provider metadata and keeps a misbehaving provider from
+// handing validation an unbounded body.
+export const MAX_MODEL_RESPONSE_BYTES = 2 * 1024 * 1024;
+// A body left unread holds its connection until garbage collection, so every refusal drains it.
+const discard = (response: Response) => response.body?.cancel().catch(() => {});
+async function readCapped(response: Response, limit: number) {
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > limit) { await discard(response); throw new Error('Model response is too large'); }
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) { await reader.cancel().catch(() => {}); throw new Error('Model response is too large'); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  // TextDecoder drops a leading BOM, as response.json() did.
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+// Zod 3 walks every element of an array before it applies .max(), so a reply within the byte cap
+// could still hold a list of thousands. The longest list any reply schema allows is 40 findings;
+// a longer list anywhere in the reply is refused before validation. Schema paths are three levels
+// deep at most; the depth bound only keeps a deeply nested reply from exhausting the stack.
+export const MAX_MODEL_LIST = 40;
+function assertListsBounded(value: unknown, depth = 0): void {
+  if (depth > 8 || value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    if (value.length > MAX_MODEL_LIST) throw new Error('Model returned an oversized list');
+    for (const item of value) assertListsBounded(item, depth + 1);
+    return;
+  }
+  for (const item of Object.values(value)) assertListsBounded(item, depth + 1);
+}
+
 export class JsonModel implements Model {
   private tail: Promise<unknown> = Promise.resolve();
   constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'>, private request: typeof fetch = fetch) {}
@@ -31,12 +73,14 @@ export class JsonModel implements Model {
               messages: [{ role: 'system', content: `${safety}\n${instruction}` }, { role: 'user', content: JSON.stringify(data) }],
             }),
           });
-          if (!response.ok) throw new Error(`Model API returned HTTP ${response.status}`);
-          const body = await response.json() as { choices?: { message?: { content?: string }; finish_reason?: string }[] };
+          if (!response.ok) { await discard(response); throw new Error(`Model API returned HTTP ${response.status}`); }
+          const body = JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES)) as { choices?: { message?: { content?: string }; finish_reason?: string }[] };
           const choice = body.choices?.[0];
           if (!choice?.message?.content || choice.finish_reason === 'length') throw new Error('Model returned empty or truncated output');
           const content = choice.message.content.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
-          return schema.parse(JSON.parse(content));
+          const parsed: unknown = JSON.parse(content);
+          assertListsBounded(parsed);
+          return schema.parse(parsed);
         } catch (e) {
           if (attempt === 2) throw e;
           await delay(500 * (attempt + 1));
