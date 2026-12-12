@@ -264,9 +264,9 @@ export class Menu {
     const wa = this.store.get<string>('wa:status', 'disabled');
     const labels: Record<string, string> = { connected: '✅ подключён', scan_qr: '📷 ждёт сканирования', connecting: '⏳ подключается',
       reconnecting: '⏳ переподключается', disabled: '— не подключён', connection_failed: '⚠️ не удалось подключиться' };
-    // 401 logged out, 440 session taken over elsewhere, 500 unusable session.
+    // 401 logged out, 440 session taken over elsewhere.
     const attention: Record<string, string> = { '401': '⚠️ устройство отвязано — подключите заново',
-      '440': '⚠️ сессия занята другим устройством — подключите заново', '500': '⚠️ сессия повреждена — подключите заново' };
+      '440': '⚠️ сессия занята другим устройством — подключите заново' };
     const label = wa.startsWith('needs_attention') ? (attention[wa.split(':')[1] ?? ''] || '⚠️ требуется переподключение') : (labels[wa] || wa);
     const lastError = wa === 'connected' ? null : this.store.get<{ code: number | null; message: string } | null>('wa:lastError', null);
     const errorLine = lastError ? `\nПоследняя ошибка: ${lastError.code ?? '—'} ${lastError.message}` : '';

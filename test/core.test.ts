@@ -35,6 +35,15 @@ test('a stuck backlog in one chat cannot starve newer messages in another chat',
   assert.equal(store.stats().pendingDelivery, 2);
   store.close();
 });
+test('stored keys are listed by type, so Baileys can delete the secrets of a cleared chat', async () => {
+  const { store } = setup();
+  const auth = sqliteAuth(store);
+  await auth.state.keys.set({ 'message-secret': { 'chat_a:1': { secret: 'x' }, 'chat%_b': { secret: 'y' } }, 'pre-key': { '1': { private: Buffer.from('p'), public: Buffer.from('q') } } } as any);
+  const ids: string[] = [];
+  for await (const id of auth.state.keys.listIds!('message-secret')) ids.push(id);
+  assert.deepEqual(ids.sort(), ['chat%_b', 'chat_a:1'], 'only that type, ids returned as stored');
+  store.close();
+});
 test('SQLite history and queued delivery survive a restart, including auth buffers', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'family-test-'));
   try {
@@ -369,6 +378,28 @@ test('a 405 keeps the saved session and makes the next attempt ask for the versi
   assert.equal(lookups, 2, 'the refused version is looked up again');
   whatsapp.stop();
   store.close();
+});
+const closedWith = (statusCode: number, message: string) => ({ connection: 'close', lastDisconnect: { error: { message, output: { statusCode } } } });
+test('a server error keeps the session and reconnects; only a logout or takeover stops', async () => {
+  for (const [code, message] of [[500, 'Stream Errored (ack)'], [408, 'Stream Errored (ack)']] as const) {
+    const { whatsapp, store, sockets } = connectable();
+    (whatsapp as any).fetchVersion = async () => ({ version: [2, 3000, 999], isLatest: true });
+    await whatsapp.connect();
+    sockets[0]!.handlers['connection.update']!(closedWith(code, message));
+    assert.equal(store.get('wa:status', ''), 'reconnecting', `${code} must retry`);
+    assert.ok((whatsapp as any).timer, `${code} must arm a reconnect`);
+    whatsapp.stop();
+    store.close();
+  }
+  for (const code of [401, 440]) {
+    const { whatsapp, store, sockets } = connectable();
+    (whatsapp as any).fetchVersion = async () => ({ version: [2, 3000, 999], isLatest: true });
+    await whatsapp.connect();
+    sockets[0]!.handlers['connection.update']!(closedWith(code, 'Connection Failure'));
+    assert.equal(store.get('wa:status', ''), `needs_attention:${code}`);
+    whatsapp.stop();
+    store.close();
+  }
 });
 test('a failed version lookup falls back to the higher of the last working and the bundled version', async () => {
   const failing = async () => ({ version: [2, 3000, 1], isLatest: false, error: new Error('x') });
