@@ -319,7 +319,7 @@ The implementation uses the [Baileys session and socket APIs](https://baileys.wi
   ```
 
   Keep that backup private and encrypted. Restore only into a stopped service, and preserve ownership for the container's `node` user (UID 1000). Do not delete the Docker volume during routine updates.
-- **Connection problems.** `/status` and the CLI report `scan_qr`, `connected`, `reconnecting`, or `needs_attention:<code>`. A logged-out/replaced/bad session needs attention rather than endless reconnecting. Re-link by stopping the service and deliberately clearing only the `wa_auth` table after backing up. Normal network disconnections reconnect with backoff. Use `/status` to inspect processing/delivery failures as well; container health is only liveness.
+- **Connection problems.** `/status` and the CLI report `scan_qr`, `connected`, `reconnecting`, or `needs_attention:<code>`. Only a logged-out (401) or replaced (440) session needs attention; re-link it from Telegram (Состояние → Подключить заново), which starts from a clean session. Everything else, network drops and server-side errors such as `500 Stream Errored` included, reconnects with backoff and keeps the session, as WhatsApp Web does. Use `/status` to inspect processing/delivery failures as well; container health is only liveness.
 
 ## Current boundaries
 

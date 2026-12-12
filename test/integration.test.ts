@@ -625,13 +625,15 @@ test('a terminal WhatsApp session reconnects from a clean slate instead of hangi
   // Never started, or the socket died: reconnect, but keep any stored credentials.
   assert.deepEqual(WhatsApp.needsFreshSession('disabled', false), { reconnect: true, wipe: false });
   assert.deepEqual(WhatsApp.needsFreshSession('reconnecting', false), { reconnect: true, wipe: false });
-  // Logged out, taken over, or unusable: the stored session cannot be resumed.
-  for (const code of ['401', '440', '500']) {
+  // Logged out or taken over: the stored session cannot be resumed.
+  for (const code of ['401', '440']) {
     assert.deepEqual(WhatsApp.needsFreshSession(`needs_attention:${code}`, false), { reconnect: true, wipe: true },
       `needs_attention:${code} must start over`);
     // Even with a socket still nominally open, a terminal status must not be reused.
     assert.deepEqual(WhatsApp.needsFreshSession(`needs_attention:${code}`, true), { reconnect: true, wipe: true });
   }
+  // A 500 parked by an older version is a server error: reconnect, but keep the credentials.
+  assert.deepEqual(WhatsApp.needsFreshSession('needs_attention:500', false), { reconnect: true, wipe: false });
 });
 test('a terminal state is explained in plain words with a way out', () => {
   const { service, store } = setup({}, { family: [] });

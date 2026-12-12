@@ -32,6 +32,14 @@ export function sqliteAuth(store: Store) {
         for (const [category, entries] of Object.entries(data)) for (const [id, value] of Object.entries(entries || {})) write(`${category}:${id}`, value);
       });
     },
+    // Lets Baileys find stored records it no longer holds in memory, so the message secrets of a
+    // chat cleared or deleted on the phone are deleted here too.
+    listIds: async function* <T extends keyof SignalDataTypeMap>(type: T) {
+      const prefix = `${type}:`;
+      // Collected before yielding, so a delete made while the caller iterates cannot disturb the scan.
+      const rows = store.db.prepare("SELECT key FROM wa_auth WHERE substr(key, 1, ?) = ?").all(prefix.length, prefix) as { key: string }[];
+      for (const { key } of rows) yield key.slice(prefix.length);
+    },
   } };
   return { state, saveCreds: () => write('creds', creds) };
 }
@@ -182,10 +190,13 @@ export class WhatsApp {
       return cached;
     }
   }
-  // A logged-out, replaced or corrupted session never reconnects on its own, and its stored
-  // credentials cannot be resumed: pairing again has to start from a clean slate.
+  // A logged-out or replaced session never reconnects on its own, and its stored
+  // credentials cannot be resumed: pairing again has to start from a clean slate. Any other
+  // needs_attention code (a 500 parked by an older version) keeps them and just reconnects.
   static needsFreshSession(status: string, socketOpen: boolean) {
-    return { reconnect: !socketOpen || status.startsWith('needs_attention'), wipe: status.startsWith('needs_attention') };
+    const parked = status.startsWith('needs_attention');
+    const wipe = status === `needs_attention:${DisconnectReason.loggedOut}` || status === `needs_attention:${DisconnectReason.connectionReplaced}`;
+    return { reconnect: !socketOpen || parked, wipe };
   }
   // Onboarding is driven from Telegram, so linking must be startable without a restart.
   private async socketReady(timeout = 20000) {
@@ -410,19 +421,25 @@ export class WhatsApp {
       }
       if (update.connection === 'close') {
         this.qr = undefined;
-        const error = update.lastDisconnect?.error as { message?: string; output?: { statusCode?: number } } | undefined;
+        const error = update.lastDisconnect?.error as { message?: string; output?: { statusCode?: number }; data?: { attrs?: { class?: unknown } } } | undefined;
         const code = error?.output?.statusCode;
         const message = String(error?.message ?? 'unknown').slice(0, 200);
+        // A stream error's message names only the child tag; for an <ack> the class says which
+        // stanza went unacknowledged, which is what tells one cause from another.
+        const ackClass = typeof error?.data?.attrs?.class === 'string' ? error.data.attrs.class.slice(0, 40) : undefined;
         this.service.store.set('wa:lastError', { code: code ?? null, message, at: new Date().toISOString() });
         // WhatsApp answered 405 when it refused rc14's retired version; drop the cached lookup so the next attempt asks again.
         if (code === 405) this.service.store.set('wa:version', null);
-        if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced || code === DisconnectReason.badSession) {
-          this.log.warn({ code, message }, 'WhatsApp session needs attention');
+        // Only these two leave credentials that cannot be resumed. A 500 (badSession) is a server-side
+        // error despite its name: WhatsApp Web keeps the session and reconnects with backoff. Treating
+        // it as terminal is what parked the app after a stream error on 2026-12-09.
+        if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced) {
+          this.log.warn({ code, message, ackClass }, 'WhatsApp session needs attention');
           this.status(`needs_attention:${code}`); return;
         }
         this.status('reconnecting');
         const wait = Math.min(60000, 1500 * 2 ** Math.min(this.reconnects++, 5));
-        this.log.warn({ code, message, retryInMs: wait, attempt: this.reconnects }, 'WhatsApp connection closed; retrying');
+        this.log.warn({ code, message, ackClass, retryInMs: wait, attempt: this.reconnects }, 'WhatsApp connection closed; retrying');
         clearTimeout(this.timer);
         this.timer = setTimeout(() => {
           void this.connect().catch((failure: unknown) => {
