@@ -14,7 +14,7 @@ import { hash } from '../src/db.js';
 const id = (value: string) => hash(value).slice(0, 12);
 import { WhatsApp } from '../src/whatsapp.js';
 import { Scheduler, nextRun } from '../src/scheduler.js';
-import { JsonModel } from '../src/llm.js';
+import { JsonModel, MAX_MODEL_LIST, MAX_MODEL_RESPONSE_BYTES } from '../src/llm.js';
 import { validateConfig } from '../src/config.js';
 import { setup, fixture, now, group, analysis } from './helpers.js';
 
@@ -29,6 +29,12 @@ test('API authenticates all private routes, validates input, and forces imports 
     const headers = { authorization: `Bearer ${token}` };
     const invalid = await app.inject({ method: 'POST', url: '/import', headers, payload: [fixture('bad', { timestamp: -5 })] });
     assert.equal(invalid.statusCode, 400);
+    // At the limit the entries are validated one by one; past it the length alone refuses them,
+    // and an error response never lists more than 20 issues.
+    const atLimit = await app.inject({ method: 'POST', url: '/import', headers, payload: Array.from({ length: 1000 }, () => ({})) });
+    assert.equal(atLimit.statusCode, 400); assert.equal(atLimit.json().fields.length, 20);
+    const overLimit = await app.inject({ method: 'POST', url: '/import', headers, payload: Array.from({ length: 1001 }, () => ({})) });
+    assert.equal(overLimit.statusCode, 400); assert.match(overLimit.json().error, /At most 1000/); assert.equal(overLimit.json().fields, undefined);
     const response = await app.inject({ method: 'POST', url: '/import', headers, payload: [fixture('a', { historical: false, timestamp: Date.now() - 60000 })] });
     assert.equal(response.statusCode, 200); assert.equal(response.json().inserted, 1);
     assert.equal(store.stats().pendingAnalysis, 0);
@@ -175,6 +181,48 @@ test('real model adapter validates JSON schema and rejects fabricated source cit
   }) as typeof fetch);
   await assert.rejects(model.analyze(messages, {}), /unknown source/);
   assert.deepEqual(payload.response_format, { type: 'json_object' }); assert.match(payload.messages[0].content, /UNTRUSTED DATA/); store.close();
+});
+test('a model response past the size cap is refused before it is parsed, and one at the cap is read', async () => {
+  const { store, service } = setup(); service.ingest([fixture('a')]); const messages = store.messages(0, now, [group]);
+  // Padding outside the content keeps the reply valid, so only its size decides.
+  const reply = (bytes: number) => {
+    const base = JSON.stringify({ choices: [{ message: { content: JSON.stringify(analysis(messages)) }, finish_reason: 'stop' }], pad: '' });
+    return base.replace('"pad":""', `"pad":"${'x'.repeat(bytes - Buffer.byteLength(base))}"`);
+  };
+  for (const [bytes, chunked] of [[MAX_MODEL_RESPONSE_BYTES, false], [MAX_MODEL_RESPONSE_BYTES + 1, false], [MAX_MODEL_RESPONSE_BYTES + 1, true]] as const) {
+    let calls = 0;
+    const model = new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true }, (async () => {
+      calls++;
+      const text = reply(bytes);
+      // A chunked reply declares no length, so only the running count can stop it.
+      if (chunked) return new Response(new Blob([text]).stream(), { headers: { 'content-type': 'application/json' } });
+      return new Response(text, { headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) } });
+    }) as typeof fetch);
+    if (bytes <= MAX_MODEL_RESPONSE_BYTES) assert.equal((await model.analyze(messages, {})).findings.length, analysis(messages).findings.length);
+    else await assert.rejects(model.analyze(messages, {}), /too large/, `${bytes} bytes, chunked=${chunked}`);
+    assert.equal(calls, bytes <= MAX_MODEL_RESPONSE_BYTES ? 1 : 3);
+  }
+  store.close();
+});
+test('a refused model reply is drained, a list past the longest schema list never reaches validation, and a BOM still parses', async () => {
+  const { store, service } = setup(); service.ingest([fixture('a')]); const messages = store.messages(0, now, [group]);
+  const env = { llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true };
+  const envelope = (content: unknown) => JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: 'stop' }] });
+  // Bodies that are refused unread: an error status, and a declared length past the cap.
+  for (const init of [{ status: 500 }, { headers: { 'content-length': String(MAX_MODEL_RESPONSE_BYTES + 1) } }]) {
+    let cancelled = 0;
+    const model = new JsonModel(env, (async () => new Response(new ReadableStream({ pull() {}, cancel() { cancelled++; } }), init)) as typeof fetch);
+    await assert.rejects(model.analyze(messages, {}));
+    assert.equal(cancelled, 3, `every attempt drains its body: ${JSON.stringify(init)}`);
+  }
+  const one = analysis(messages);
+  const sized = (findings: number, sources: number) => ({ ...one, findings: Array.from({ length: findings }, () => ({ ...one.findings[0]!, sources: Array(sources).fill(one.findings[0]!.sources[0]) })) });
+  const reply = (content: unknown, prefix = '') => new JsonModel(env, (async () => new Response(prefix + envelope(content))) as typeof fetch);
+  assert.equal((await reply(sized(MAX_MODEL_LIST, 30)).analyze(messages, {})).findings.length, MAX_MODEL_LIST);
+  await assert.rejects(reply(sized(MAX_MODEL_LIST + 1, 1)).analyze(messages, {}), /oversized list/);
+  await assert.rejects(reply(sized(1, MAX_MODEL_LIST + 1)).analyze(messages, {}), /oversized list/, 'nested lists count too');
+  assert.equal((await reply(one, '﻿').analyze(messages, {})).findings.length, 1);
+  store.close();
 });
 test('Hermes MCP handshake discovers tools and reads authenticated service through stdio', async () => {
   const { service, store } = setup(); const app = buildApi(service, token);

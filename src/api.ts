@@ -11,6 +11,9 @@ export const incomingSchema = z.object({
   timestamp: z.number().int().positive().refine(t => t <= Date.now() + 300000, 'Timestamp is in the future'),
   text: z.string().min(1).max(100000), kind: z.string().max(40).optional(),
 });
+const MAX_IMPORT = 1000;
+// Enough to fix a request by hand; a response listing every issue of a large body is itself large.
+const MAX_REPORTED_ISSUES = 20;
 export function buildApi(service: FamilyService, token: string, whatsapp?: WhatsApp) {
   const app = Fastify({ logger: false, bodyLimit: 5 * 1024 * 1024, requestTimeout: 120000 });
   app.addHook('onRequest', async (request, reply) => {
@@ -20,7 +23,7 @@ export function buildApi(service: FamilyService, token: string, whatsapp?: Whats
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return reply.code(401).send({ error: 'Unauthorized' });
   });
   app.setErrorHandler((error, _request, reply) => {
-    if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Invalid request', fields: error.issues.map(i => ({ path: i.path, message: i.message })) });
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: 'Invalid request', fields: error.issues.slice(0, MAX_REPORTED_ISSUES).map(i => ({ path: i.path, message: i.message })) });
     // Raised deliberately for the caller — an impossible period, an unknown group. Its text
     // is safe to return, and a 503 would make a typo indistinguishable from an outage.
     if (error instanceof ReplyError) return reply.code(400).send({ error: (error as ReplyError).message });
@@ -70,7 +73,10 @@ export function buildApi(service: FamilyService, token: string, whatsapp?: Whats
     return service.topics(q);
   });
   app.post('/import', async request => {
-    const messages = z.array(incomingSchema).min(1).max(1000).parse(request.body);
+    // Zod 3 validates every element before it applies .max(), so a 5 MiB body of tiny entries
+    // would build millions of issues. The length is refused first.
+    if (Array.isArray(request.body) && request.body.length > MAX_IMPORT) throw new ReplyError(`At most ${MAX_IMPORT} messages per request`);
+    const messages = z.array(incomingSchema).min(1).max(MAX_IMPORT).parse(request.body);
     // All externally supplied history is historical, even if it includes a 'live' flag.
     return service.ingest(messages.map(m => ({ ...m, historical: true })));
   });
