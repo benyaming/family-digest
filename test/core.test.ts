@@ -912,7 +912,7 @@ test('a version 6 database drops the alerts table and keeps its messages and que
     const path = join(dir, 'state.sqlite');
     let store = new Store(path);
     store.insert(fixture('kept'));
-    store.db.exec(`DROP TABLE events; DROP TABLE outbox;
+    store.db.exec(`DROP TABLE events; DROP TABLE outbox; ALTER TABLE messages DROP COLUMN edited_at;
       CREATE TABLE outbox (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
         urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT);
@@ -925,6 +925,7 @@ test('a version 6 database drops the alerts table and keeps its messages and que
     assert.equal(store.stats().messages, 1);
     assert.equal(store.stats().pendingAnalysis, 1);
     assert.equal(store.stats().pendingDelivery, 1);
+    assert.equal(store.pending([group])[0]!.edited_at, null);
     assert.ok((store.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[]).some(c => c.name === 'event_id'));
     assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='alerts'").get()!.n, 0);
     assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 7);
@@ -1171,17 +1172,40 @@ test('staff has the last word on what a parent said in the same batch', async ()
   assert.match(told!, /<b>А: Выезд в 08:00<\/b>\nВыезд в 08:00, как и было\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.\nСо слов родителей\.$/);
   assert.deepEqual(await batch({}), [], 'and when neither changes anything, nothing is sent');
 });
-test('an edited message counts from the edit, not from when it was first posted', async () => {
-  const { service, store } = script({ a: () => [{}] });
-  await read(service, 'a', { timestamp: now - 600000 });
-  assert.equal(store.openEvents(now)[0]!.saidAt, now - 600000);
+/** Delivers an edit or a deletion the way WhatsApp does: as a message of its own, with its own time. */
+function editBy(service: FamilyService, id: string, at: number, text?: string) {
+  const whatsapp = new WhatsApp(service);
+  const protocolMessage = text ? { key: { id }, type: 14, editedMessage: { conversation: text } } : { key: { id }, type: 0 };
+  (whatsapp as any).receive([{ key: { remoteJid: group, id: `${id}-edit-${at}` }, message: { protocolMessage }, messageTimestamp: at / 1000 }], false);
+}
+test('an edited message is as old as its edit: in the order of reading, for the model and in the event', async () => {
+  const seen = new Map<string, number[]>();
+  const { service, store } = script({ first: () => [{}], between: () => [], off: (_, event) => [{ event, ...cancellation }] });
+  const analyze = service.model.analyze.bind(service.model);
+  service.model.analyze = (messages, context, earlier) => {
+    seen.set(messages[0]!.external_id, (context as { knownEvents: { told: { saidAt: number }[] }[] }).knownEvents.flatMap(e => e.told.map(t => t.saidAt)));
+    return analyze(messages, context, earlier);
+  };
+  // A post, a typo fixed in it, and its cancellation in another group, all before one pass.
+  service.ingest([fixture('first', { timestamp: now - 60000 }), fixture('between', { chatId: second, timestamp: now - 50000 })]);
+  editBy(service, 'first', now - 45000, 'מחר טיול, להביא מים');
+  service.ingest([fixture('off', { chatId: second, timestamp: now - 20000 })]);
+  await service.analyzePending(now);
+  assert.deepEqual([...seen.keys()], ['between', 'first', 'off']);
+  assert.deepEqual(seen.get('off'), [now - 45000], 'older than the cancellation, which can therefore undo it');
   store.close();
-  const edited = script({ a: () => [{}] });
-  edited.service.ingest([fixture('a', { timestamp: now - 600000 })]);
-  edited.store.db.prepare("UPDATE messages SET text='הטיול מבוטל', revision=2").run();
-  await edited.service.analyzePending(now);
-  assert.equal(edited.store.openEvents(now)[0]!.saidAt, now);
-  edited.store.close();
+});
+test('an edit keeps its own time, a replay changes nothing, and one without a time is as old as its arrival', () => {
+  const { service, store } = setup();
+  service.ingest([fixture('a')]);
+  const row = () => store.db.prepare('SELECT text,revision,edited_at,analyzed FROM messages').get() as { revision: number; edited_at: number | null; analyzed: number };
+  assert.equal(row().edited_at, null);
+  editBy(service, 'a', now - 30000, 'מבוטל'); assert.deepEqual([row().revision, row().edited_at], [2, now - 30000]);
+  editBy(service, 'a', now - 10000, 'מבוטל'); assert.deepEqual([row().revision, row().edited_at], [2, now - 30000]);
+  const before = Date.now();
+  editBy(service, 'a', Number.NaN, 'לא מבוטל'); assert.ok(row().edited_at! >= before && row().edited_at! <= Date.now());
+  editBy(service, 'a', now - 5000); assert.deepEqual([row().edited_at, row().analyzed], [now - 5000, 1]);
+  store.close();
 });
 test('the model is told when the message behind an event was written, not when it was read', async () => {
   const seen: number[] = [];

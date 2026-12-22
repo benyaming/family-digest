@@ -6,7 +6,11 @@ export class ReplyError extends Error {}
 export interface Message {
   id: string; chat_id: string; external_id: string; sender: string;
   timestamp: number; text: string; kind: string; historical: number; analyzed: number; alerted?: number; revision: number;
+  /** When the text was last changed by an edit. */
+  edited_at?: number | null;
 }
+/** When a message came to say what it says now. */
+export const saidAt = (m: Pick<Message, 'timestamp' | 'edited_at'>) => m.edited_at ?? m.timestamp;
 export interface IncomingMessage {
   chatId: string; externalId: string; sender: string; timestamp: number;
   text: string; kind?: string; historical?: boolean;

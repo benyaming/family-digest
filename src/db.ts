@@ -48,7 +48,7 @@ export class Store {
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, external_id TEXT NOT NULL,
         sender TEXT NOT NULL, timestamp INTEGER NOT NULL, text TEXT NOT NULL,
         kind TEXT NOT NULL, historical INTEGER NOT NULL, analyzed INTEGER NOT NULL DEFAULT 0,
-        alerted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+        alerted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, edited_at INTEGER,
         UNIQUE(chat_id, external_id)
       );
       CREATE INDEX IF NOT EXISTS messages_time ON messages(timestamp, chat_id);
@@ -105,6 +105,8 @@ export class Store {
       this.transaction(() => {
         const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
         if (!outboxColumns.some(c => c.name === 'event_id')) this.db.exec('ALTER TABLE outbox ADD COLUMN event_id INTEGER');
+        const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+        if (!messageColumns.some(c => c.name === 'edited_at')) this.db.exec('ALTER TABLE messages ADD COLUMN edited_at INTEGER');
         // Superseded by events. It held a title and a hash, too little to seed an event from.
         this.db.exec('DROP TABLE IF EXISTS alerts');
         this.db.exec('PRAGMA user_version=7');
@@ -140,7 +142,7 @@ export class Store {
     // Take turns between chats. A chat whose messages keep failing analysis holds its
     // backlog at the front of the queue, and a global oldest-first window would let it
     // starve newer messages in every other chat until that backlog ages out.
-    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision FROM (
+    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,id) turn FROM messages
         WHERE analyzed=0 AND historical=0 AND chat_id IN (${chats.map(() => '?')})
       ) ORDER BY turn,timestamp,id LIMIT ?`)

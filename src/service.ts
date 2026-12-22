@@ -1,7 +1,7 @@
 import { hash, Store } from './db.js';
 import type { Config, Group } from './config.js';
 import { escapeHtml } from './menu.js';
-import { ReplyError, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
+import { ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
 /** A unit whose messages changed under it while the model was running. */
@@ -205,7 +205,7 @@ export class FamilyService {
       // group must not be read after its cancellation in another. A unit is therefore a run
       // of one group's messages that no other group interrupts.
       const runs: { group: Group; messages: Message[] }[] = [];
-      for (const message of pending.filter(m => !stale.includes(m)).sort((a, b) => a.timestamp - b.timestamp)) {
+      for (const message of pending.filter(m => !stale.includes(m)).sort((a, b) => saidAt(a) - saidAt(b))) {
         const group = this.groups.find(g => g.id === message.chat_id);
         if (!group) continue;
         if (runs.at(-1)?.group.id === group.id) runs.at(-1)!.messages.push(message);
@@ -373,8 +373,7 @@ export class FamilyService {
     const send = (recipient: string, eventId: number, who: string, title: string, lines: string[], loud: boolean) =>
       this.store.enqueue(`${key}:${eventId}`, recipient, `${loud ? '🚨' : '🔔'} <b>${escapeHtml(`${who ? `${who}: ` : ''}${title}`)}</b>\n${escapeHtml(lines.join('\n'))}`, false, loud, now, 'HTML', eventId);
     const audience = this.audience(group);
-    // An edited message says what it says as of now, whatever its timestamp.
-    const saidAt = Math.max(...unit.filter(m => finding.sources.includes(m.id)).map(m => m.revision > 1 ? now : m.timestamp));
+    const at = Math.max(...unit.filter(m => finding.sources.includes(m.id)).map(saidAt));
     // Something this very batch announced has no id the model could have named.
     const occurrence = finding.event ?? [...keys].map(k => created.get(k)).find(Boolean);
     const events = (occurrence && this.knownEvents(now).get(occurrence)) || [];
@@ -386,7 +385,7 @@ export class FamilyService {
       // asked for less, or for more.
       const children = events.length ? untold : audience;
       const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt,
-        basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt }, now);
+        basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt: at }, now);
       if (!events.length) for (const k of keys) created.set(k, `e${id}`);
       written.set(id, finding.basis);
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
@@ -412,7 +411,7 @@ export class FamilyService {
         dueAt: dueAt ?? event.dueAt,
         // An emergency reopens what was answered: the next answer is awaited, and told.
         basis: answer ? 'answered' : emergency ? 'report' : event.basis,
-        urgent: urgent || (event.urgent && !answer), saidAt: Math.max(saidAt, event.saidAt) }, now);
+        urgent: urgent || (event.urgent && !answer), saidAt: Math.max(at, event.saidAt) }, now);
       written.set(id, finding.basis);
       for (const recipient of this.recipients) {
         // What is still queued is out of date. It leaves with its replacement, which then has

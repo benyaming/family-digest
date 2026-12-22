@@ -319,10 +319,10 @@ export class WhatsApp {
       const protocol = content?.protocolMessage;
       if (protocol?.key?.id && protocol.editedMessage) {
         const edited = extractText(protocol.editedMessage);
-        if (edited) this.edit(chatId, protocol.key.id, edited.text);
+        if (edited) this.edit(chatId, protocol.key.id, edited.text, message.messageTimestamp);
         continue;
       }
-      if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, '[Сообщение удалено]', true); continue; }
+      if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, '[Сообщение удалено]', message.messageTimestamp, true); continue; }
       const extracted = extractText(content);
       if (!extracted) continue;
       const timestamp = Number(message.messageTimestamp) * 1000;
@@ -354,15 +354,17 @@ export class WhatsApp {
       finally { this.backfilling.delete(chatId); }
     })();
   }
-  private edit(chatId: string, externalId: string, text: string, deleted = false) {
+  private edit(chatId: string, externalId: string, text: string, seconds: unknown, deleted = false) {
     if (!this.service.chatIds.includes(chatId)) return;
+    // An edit without a usable time of its own is as old as its arrival.
+    const sent = Number(seconds) * 1000, at = sent > 0 && sent <= Date.now() ? sent : Date.now();
     // The revision bump is what stops an analysis already running against the old text from
     // completing this row: it claimed a revision that no longer exists. A deletion settles.
     // Only an edit that changes the text is a new revision. WhatsApp can redeliver the same
     // edit, and treating a replay as a revision would reopen completed work and let a
     // reworded re-analysis alert the family about a message that never changed.
-    this.service.store.db.prepare('UPDATE messages SET text=?,analyzed=?,revision=revision+1 WHERE chat_id=? AND external_id=? AND text<>?')
-      .run(text, +deleted, chatId, externalId, text);
+    this.service.store.db.prepare('UPDATE messages SET text=?,analyzed=?,edited_at=?,revision=revision+1 WHERE chat_id=? AND external_id=? AND text<>?')
+      .run(text, +deleted, at, chatId, externalId, text);
   }
   async connect() {
     if (this.stopping) return;
@@ -404,8 +406,8 @@ export class WhatsApp {
     socket.ev.on('messages.update', live(updates => {
       for (const { key, update } of updates) {
         if (!key.remoteJid || !key.id) continue;
-        if (update.message === null) this.edit(key.remoteJid, key.id, '[Сообщение удалено]', true);
-        else if (update.message) { const m = extractText(update.message); if (m) this.edit(key.remoteJid, key.id, m.text); }
+        if (update.message === null) this.edit(key.remoteJid, key.id, '[Сообщение удалено]', update.messageTimestamp, true);
+        else if (update.message) { const m = extractText(update.message); if (m) this.edit(key.remoteJid, key.id, m.text, update.messageTimestamp); }
       }
     }));
     socket.ev.on('connection.update', update => {
