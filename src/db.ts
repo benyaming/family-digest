@@ -192,12 +192,12 @@ export class Store {
   /**
    * What can still be repeated, changed or called off: told or mentioned within two weeks, not
    * yet past, or still queued. The limit only bounds the prompt; it is several times what a
-   * family's groups produce in two weeks.
+   * family's groups produce in two weeks, and what is queued or ahead comes first.
    */
   openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
     return this.db.prepare(`SELECT id,occurrence,title,told,children,basis,urgent,due_at dueAt,said_at saidAt FROM events
-      WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY updated_at DESC,id DESC LIMIT ?`)
-      .all(now - 14 * 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
+      WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY id IN (${Store.queuedEvents}) DESC, coalesce(due_at>?,0) DESC, updated_at DESC, id DESC LIMIT ?`)
+      .all(now - 14 * 86400000, now - 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
   }
   private static queuedEvents = 'SELECT event_id FROM outbox WHERE sent_at IS NULL AND event_id IS NOT NULL';
   /** Without an occurrence the event is the first of its own. */

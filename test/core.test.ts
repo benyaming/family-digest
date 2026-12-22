@@ -1016,7 +1016,7 @@ test('another child is told in the words of their own group, not in those still 
     return { overview: '', memories: [], findings: [{ ...analysis(messages).findings[0]!, event: known,
       title: known ? 'Белая рубашка завтра' : 'Белая рубашка и 40 шекелей', detail: known ? 'Прийти в белом.' : 'Прийти в белом, сдать 40 шекелей.' }] };
   } }, twoChildren);
-  service.ingest([fixture('a'), fixture('b', { chatId: second })]);
+  service.ingest([fixture('a'), fixture('b', { chatId: second, timestamp: now - 50000 })]);
   await service.analyzePending(now);
   const texts = outbox(store).filter(r => r.chat_id === '111').map(r => r.text);
   assert.equal(texts.length, 2);
@@ -1263,9 +1263,9 @@ test('a cancellation on the day finds its event although the deadline told with 
 test('a backlog is read in the order it was said, across groups', async () => {
   const order: string[] = [];
   const { service, store } = setup({ analyze: async messages => { order.push(...messages.map(m => m.external_id)); return { overview: '', memories: [], findings: [] }; } }, twoChildren);
-  service.ingest([fixture('later', { timestamp: now - 10000 }), fixture('sooner', { chatId: second, timestamp: now - 50000 })]);
+  service.ingest([fixture('fourth', { timestamp: now - 10000 }), fixture('third', { timestamp: now - 20000 }), fixture('first', { timestamp: now - 50000 }), fixture('second', { chatId: second, timestamp: now - 30000 })]);
   await service.analyzePending(now);
-  assert.deepEqual(order, ['sooner', 'later']);
+  assert.deepEqual(order, ['first', 'second', 'third', 'fourth'], 'a group’s own messages are split where another group spoke');
   store.close();
 });
 test('two posts matched to an event already over are both told', async () => {
@@ -1349,6 +1349,14 @@ test('retention keeps an event while its notice is queued or its day is ahead', 
   store.prune(30, now);
   assert.deepEqual(store.openEvents(now).map(e => e.title).sort(), ['ahead', 'queued']);
   assert.equal(Number(store.db.prepare('SELECT count(*) n FROM events').get()!.n), 2);
+  store.close();
+});
+test('the event limit never hides what is queued or still ahead', () => {
+  const store = new Store(':memory:');
+  const add = (title: string, dueAt: number | null, at: number) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false, saidAt: at }, at);
+  store.enqueue('k', '111', 'text', false, false, now, 'HTML', add('queued', null, now - 5000)); add('ahead', now + 86400000, now - 4000);
+  for (let i = 0; i < 5; i++) add(`recent ${i}`, null, now - i);
+  assert.deepEqual(store.openEvents(now, 3).map(e => e.title), ['queued', 'ahead', 'recent 0']);
   store.close();
 });
 test('five fragments reporting one action produce one alert, not five', async () => {

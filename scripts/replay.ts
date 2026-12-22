@@ -2,8 +2,9 @@
  * Replays stored history through the alert pipeline and prints what the parents would have
  * been told. It has no WhatsApp or Telegram client: the only outside call is to the model.
  *
- *   LLM_BASE_URL=… LLM_API_KEY=… LLM_MODEL=… tsx scripts/replay.ts HISTORY.sqlite OUT.sqlite FROM TO [--active | --digest]
+ *   LLM_BASE_URL=… LLM_API_KEY=… LLM_MODEL=… npx tsx scripts/replay.ts HISTORY.sqlite OUT.sqlite FROM TO [--active | --digest]
  *
+ * Nothing is known at FROM, so start before the first notice whose repeats matter.
  * HISTORY is a copy of the service database and is opened read-only; OUT must not exist. Rules
  * come from config.json or CONFIG_PATH, as they do for the service.
  * --active only analyses the moments in which the live service had found something to act on,
@@ -43,7 +44,7 @@ const POLL = config.alertPollSeconds * 1000;
 const activeAt = new Map<string, number[]>();
 for (const row of history.prepare('SELECT chat_id,created_at,result FROM analyses WHERE created_at>=? AND created_at<?').all(from, to + 86400000)) {
   const result = JSON.parse(String(row.result)) as Analysis;
-  if (!result.findings.some(f => f.actionable && f.priority !== 'routine')) continue;
+  if (!result.findings.some(f => f.priority !== 'routine')) continue;
   activeAt.set(String(row.chat_id), [...(activeAt.get(String(row.chat_id)) ?? []), Number(row.created_at)]);
 }
 // The live service read a message on the first poll after it arrived, plus the model's time.

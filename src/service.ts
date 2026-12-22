@@ -201,10 +201,17 @@ export class FamilyService {
       const stale = pending.filter(m => m.timestamp < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       const failures: unknown[] = [];
-      // Read in the order it was said, across groups: after a backlog, a forward of the
-      // original in one group must not be read after its cancellation in another.
-      const work = this.groups.flatMap(group => this.planUnits(pending.filter(m => m.chat_id === group.id && !stale.includes(m)), this.config.chunkCharacters)
-        .map(unit => ({ group, unit }))).sort((a, b) => a.unit.at(-1)!.timestamp - b.unit.at(-1)!.timestamp);
+      // Read in the order it was said, across groups: after a backlog, the original in one
+      // group must not be read after its cancellation in another. A unit is therefore a run
+      // of one group's messages that no other group interrupts.
+      const runs: { group: Group; messages: Message[] }[] = [];
+      for (const message of pending.filter(m => !stale.includes(m)).sort((a, b) => a.timestamp - b.timestamp)) {
+        const group = this.groups.find(g => g.id === message.chat_id);
+        if (!group) continue;
+        if (runs.at(-1)?.group.id === group.id) runs.at(-1)!.messages.push(message);
+        else runs.push({ group, messages: [message] });
+      }
+      const work = runs.flatMap(({ group, messages }) => this.planUnits(messages, this.config.chunkCharacters).map(unit => ({ group, unit })));
       for (const { group, unit } of work) {
         try {
           // Include a small recent conversation window so replies/corrections have context.

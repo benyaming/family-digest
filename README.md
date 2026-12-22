@@ -301,7 +301,7 @@ npm run dev
 
 Tests use fake model and Telegram transports, an in-memory or temporary SQLite database, and a real MCP stdio client/server handshake. They make no live model calls and send no Telegram messages. The container can be built with `docker build -t family-brief:local .`.
 
-`scripts/replay.ts` runs stored history through the alert pipeline with your model and prints what the parents would have been told, or the digest with `--digest`. It opens a copy of the database read-only, writes to a new one and has no WhatsApp or Telegram client; usage is at the top of the file.
+`scripts/replay.ts` runs stored history through the alert pipeline with your model and prints what the parents would have been told had nothing been told before, or the digest with `--digest`. It opens a copy of the database read-only, writes to a new one and has no WhatsApp or Telegram client; usage is at the top of the file.
 
 After building, `node scripts/smoke-docker.mjs` verifies an isolated container's authenticated API, Hebrew import/search, non-root execution, read-only filesystem, CLI, and persistence through restart. It creates and removes only its own temporary container and volume.
 
