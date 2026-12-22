@@ -319,7 +319,8 @@ export class WhatsApp {
       const protocol = content?.protocolMessage;
       if (protocol?.key?.id && protocol.editedMessage) {
         const edited = extractText(protocol.editedMessage);
-        if (edited) this.edit(chatId, protocol.key.id, edited.text, message.messageTimestamp);
+        // When it was edited, not when the edit was delivered.
+        if (edited) this.edit(chatId, protocol.key.id, edited.text, Number(protocol.timestampMs) / 1000 || message.messageTimestamp);
         continue;
       }
       if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, '[Сообщение удалено]', message.messageTimestamp, true); continue; }
@@ -363,8 +364,11 @@ export class WhatsApp {
     // Only an edit that changes the text is a new revision. WhatsApp can redeliver the same
     // edit, and treating a replay as a revision would reopen completed work and let a
     // reworded re-analysis alert the family about a message that never changed.
-    this.service.store.db.prepare('UPDATE messages SET text=?,analyzed=?,edited_at=?,revision=revision+1 WHERE chat_id=? AND external_id=? AND text<>?')
-      .run(text, +deleted, at, chatId, externalId, text);
+    // An earlier edit redelivered after a later one is a replay too. The sender's clock may run
+    // behind the server's, so an edit is never taken to be older than its message.
+    this.service.store.db.prepare(`UPDATE messages SET text=?,analyzed=?,edited_at=max(?,timestamp),revision=revision+1
+      WHERE chat_id=? AND external_id=? AND text<>? AND (? OR edited_at IS NULL OR edited_at<=max(?,timestamp))`)
+      .run(text, +deleted, at, chatId, externalId, text, +deleted, at);
   }
   async connect() {
     if (this.stopping) return;

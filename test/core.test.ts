@@ -1173,10 +1173,10 @@ test('staff has the last word on what a parent said in the same batch', async ()
   assert.deepEqual(await batch({}), [], 'and when neither changes anything, nothing is sent');
 });
 /** Delivers an edit or a deletion the way WhatsApp does: as a message of its own, with its own time. */
-function editBy(service: FamilyService, id: string, at: number, text?: string) {
+function editBy(service: FamilyService, id: string, at: number, text?: string, delivered = at) {
   const whatsapp = new WhatsApp(service);
-  const protocolMessage = text ? { key: { id }, type: 14, editedMessage: { conversation: text } } : { key: { id }, type: 0 };
-  (whatsapp as any).receive([{ key: { remoteJid: group, id: `${id}-edit-${at}` }, message: { protocolMessage }, messageTimestamp: at / 1000 }], false);
+  const protocolMessage = text ? { key: { id }, type: 14, timestampMs: at, editedMessage: { conversation: text } } : { key: { id }, type: 0 };
+  (whatsapp as any).receive([{ key: { remoteJid: group, id: `${id}-edit-${at}` }, message: { protocolMessage }, messageTimestamp: delivered / 1000 }], false);
 }
 test('an edited message is as old as its edit: in the order of reading, for the model and in the event', async () => {
   const seen = new Map<string, number[]>();
@@ -1195,6 +1195,24 @@ test('an edited message is as old as its edit: in the order of reading, for the 
   assert.deepEqual(seen.get('off'), [now - 45000], 'older than the cancellation, which can therefore undo it');
   store.close();
 });
+test('a post edited later is not context for what was said before the edit', async () => {
+  const seen: string[][] = [];
+  const { service, store } = setup({ analyze: async (messages, _context, earlier = []) => { seen.push([...earlier.map(m => `(${m.external_id})`), ...messages.map(m => m.external_id)]); return { overview: '', memories: [], findings: [] }; } }, twoChildren);
+  service.ingest([fixture('post', { timestamp: now - 60000 }), fixture('reply', { timestamp: now - 50000 }), fixture('other', { chatId: second, timestamp: now - 45000 })]);
+  editBy(service, 'post', now - 40000, 'הטיול מבוטל');
+  await service.analyzePending(now);
+  assert.deepEqual(seen, [['reply'], ['other'], ['(reply)', 'post']]);
+  store.close();
+});
+test('an edit from a clock running behind still applies, and is no older than its message', () => {
+  const { service, store } = setup();
+  service.ingest([fixture('a', { timestamp: now - 60000 })]);
+  for (const [i, text] of ['ראשון', 'שני'].entries()) {
+    editBy(service, 'a', now - 300000 + i * 1000, text, now - 50000);
+    assert.deepEqual({ ...store.db.prepare('SELECT text,edited_at FROM messages').get() }, { text, edited_at: now - 60000 });
+  }
+  store.close();
+});
 test('an edit keeps its own time, a replay changes nothing, and one without a time is as old as its arrival', () => {
   const { service, store } = setup();
   service.ingest([fixture('a')]);
@@ -1202,6 +1220,8 @@ test('an edit keeps its own time, a replay changes nothing, and one without a ti
   assert.equal(row().edited_at, null);
   editBy(service, 'a', now - 30000, 'מבוטל'); assert.deepEqual([row().revision, row().edited_at], [2, now - 30000]);
   editBy(service, 'a', now - 10000, 'מבוטל'); assert.deepEqual([row().revision, row().edited_at], [2, now - 30000]);
+  editBy(service, 'a', now - 20000, 'מבוטל לגמרי', now - 1000); assert.deepEqual([row().revision, row().edited_at], [3, now - 20000], 'edited then, delivered later');
+  editBy(service, 'a', now - 30000, 'מבוטל'); assert.deepEqual([row().revision, row().edited_at], [3, now - 20000], 'an earlier edit redelivered');
   const before = Date.now();
   editBy(service, 'a', Number.NaN, 'לא מבוטל'); assert.ok(row().edited_at! >= before && row().edited_at! <= Date.now());
   editBy(service, 'a', now - 5000); assert.deepEqual([row().edited_at, row().analyzed], [now - 5000, 1]);

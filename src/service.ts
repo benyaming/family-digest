@@ -215,8 +215,8 @@ export class FamilyService {
       for (const { group, unit } of work) {
         try {
           // Include a small recent conversation window so replies/corrections have context.
-          const start = Math.min(...unit.map(m => m.timestamp));
-          const earlier = this.store.db.prepare('SELECT * FROM messages WHERE chat_id=? AND timestamp>=? AND timestamp<? ORDER BY timestamp DESC,id DESC LIMIT 15')
+          const start = Math.min(...unit.map(saidAt));
+          const earlier = this.store.db.prepare('SELECT * FROM messages WHERE chat_id=? AND coalesce(edited_at,timestamp)>=? AND coalesce(edited_at,timestamp)<? ORDER BY timestamp DESC,id DESC LIMIT 15')
             .all(group.id, start - 6 * 3600000, start) as unknown as Message[];
           const context = earlier.filter(m => m.text.length < 2000);
           // A message larger than one model call is split here, inside the unit. Every
