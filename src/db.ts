@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import type { IncomingMessage, Message, Memory } from './types.js';
+import type { FamilyEvent, IncomingMessage, Message, Memory } from './types.js';
 
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const PARTICLES = ['ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש'];
@@ -18,6 +18,25 @@ export function searchVariants(token: string): string[] {
   const variants = new Set(bases);
   for (const base of bases) if (base.length >= 3) for (const particle of PARTICLES) variants.add(particle + base);
   return [...variants];
+}
+/**
+ * Cuts a long text into Telegram-sized parts at a line break, else at a space. Lengths are
+ * UTF-16 units, which is what Telegram's 4096 limit counts.
+ */
+export function splitText(text: string, max = 3500): string[] {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    const window = rest.slice(0, max);
+    let cut = window.lastIndexOf('\n');
+    if (cut < max / 2) cut = Math.max(cut, window.lastIndexOf(' '));
+    // An unbroken run has no good place to cut; only never split a surrogate pair.
+    if (cut <= 0) cut = /[\uD800-\uDBFF]$/.test(window) ? max - 1 : max;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^[\n ]/, '');
+  }
+  if (rest) parts.push(rest);
+  return parts;
 }
 export class Store {
   db: DatabaseSync;
@@ -45,12 +64,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, value TEXT NOT NULL, confirmed INTEGER NOT NULL, sources TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, title TEXT NOT NULL, fingerprint TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS alerts_fingerprint ON alerts(fingerprint, created_at);
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL,
+        due_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
         urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT
+        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT, event_id INTEGER
       );
     `);
     // One transaction for schema, data and version together. Three autocommitted steps meant
@@ -77,6 +99,15 @@ export class Store {
         // once, at the upgrade, and only for a database that predates this version.
         if (version > 0) this.db.exec('UPDATE messages SET analyzed=1 WHERE analyzed=0');
         this.db.exec('PRAGMA user_version=6');
+      });
+    }
+    if (version < 7) {
+      this.transaction(() => {
+        const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
+        if (!outboxColumns.some(c => c.name === 'event_id')) this.db.exec('ALTER TABLE outbox ADD COLUMN event_id INTEGER');
+        // Superseded by events. It held a title and a hash, too little to seed an event from.
+        this.db.exec('DROP TABLE IF EXISTS alerts');
+        this.db.exec('PRAGMA user_version=7');
       });
     }
   }
@@ -157,13 +188,30 @@ export class Store {
       value=excluded.value,confirmed=excluded.confirmed,sources=excluded.sources,updated_at=excluded.updated_at
       WHERE excluded.confirmed=1 OR memory.confirmed=0`).run(key, value, +confirmed, JSON.stringify(sources), now);
   }
+  /** What the parents already know and might hear about again, most recently touched first. */
+  openEvents(now = Date.now(), limit = 40): FamilyEvent[] {
+    return this.db.prepare(`SELECT id,title,told,children,due_at dueAt,created_at createdAt,updated_at updatedAt FROM events
+      WHERE updated_at>? OR due_at>? ORDER BY updated_at DESC,id DESC LIMIT ?`)
+      .all(now - 14 * 86400000, now - 86400000, limit).map(row => ({ ...row, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
+  }
+  addEvent(event: Pick<FamilyEvent, 'title' | 'told' | 'children' | 'dueAt'>, now = Date.now()): number {
+    return Number(this.db.prepare('INSERT INTO events(title,told,children,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?)')
+      .run(event.title, event.told, JSON.stringify(event.children), event.dueAt, now, now).lastInsertRowid);
+  }
+  updateEvent(event: FamilyEvent, now = Date.now()) {
+    this.db.prepare('UPDATE events SET title=?,told=?,children=?,due_at=?,updated_at=? WHERE id=?')
+      .run(event.title, event.told, JSON.stringify(event.children), event.dueAt, now, event.id);
+  }
+  /** Takes back what is still queued about an event for one chat, so newer facts can replace it. */
+  withdraw(eventId: number, chatId: string): { urgent: boolean } | undefined {
+    const rows = this.db.prepare('DELETE FROM outbox WHERE event_id=? AND chat_id=? AND sent_at IS NULL RETURNING urgent').all(eventId, chatId);
+    return rows.length ? { urgent: rows.some(row => !!row.urgent) } : undefined;
+  }
   forget(key: string) { return this.db.prepare('DELETE FROM memory WHERE key=?').run(key).changes; }
-  enqueue(key: string, chatId: string, text: string, silent = false, urgent = false, now = Date.now(), parseMode?: string) {
-    // Split by Unicode code points, keeping below Telegram's UTF-16 message limit.
-    const points = Array.from(text || 'Нет новых сообщений.');
-    for (let i = 0, part = 0; i < points.length; i += 1800, part++) {
-      this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode) VALUES(?,?,?,?,?,?,?)`)
-        .run(hash(`${key}\0${chatId}\0${part}`), chatId, points.slice(i, i + 1800).join(''), +silent, +urgent, now, parseMode ?? null);
+  enqueue(key: string, chatId: string, text: string, silent = false, urgent = false, now = Date.now(), parseMode?: string, eventId?: number) {
+    for (const [part, piece] of splitText(text || 'Нет новых сообщений.').entries()) {
+      this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode,event_id) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(hash(`${key}\0${chatId}\0${part}`), chatId, piece, +silent, +urgent, now, parseMode ?? null, eventId ?? null);
     }
   }
   // A QR is useless as text in a chat, so pairing images ride the same retrying outbox.
@@ -191,7 +239,7 @@ export class Store {
     this.transaction(() => {
       this.db.prepare('DELETE FROM messages WHERE timestamp<?').run(before);
       this.db.prepare('DELETE FROM analyses WHERE created_at<?').run(before);
-      this.db.prepare('DELETE FROM alerts WHERE created_at<?').run(before);
+      this.db.prepare('DELETE FROM events WHERE updated_at<?').run(before);
       this.db.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND created_at<?').run(before);
       this.db.prepare('DELETE FROM memory WHERE confirmed=0 AND updated_at<?').run(before);
     });

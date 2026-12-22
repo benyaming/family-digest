@@ -12,12 +12,18 @@ export interface IncomingMessage {
   text: string; kind?: string; historical?: boolean;
 }
 const sources = z.array(z.string().min(1)).min(1).max(30);
+// The fields that decide whether parents hear about something fail towards telling them: an
+// unknown event is a new one, and a change that is missing or unreadable is still a change.
 export const findingSchema = z.object({
   title: z.string().min(1).max(250), detail: z.string().min(1).max(1600),
   priority: z.enum(['routine', 'important', 'urgent']),
   actionable: z.boolean(), confidence: z.number().min(0).max(1),
   eventKey: z.string().max(200),
   dueAt: z.string().datetime({ offset: true }).nullable(),
+  event: z.string().max(40).nullable().catch(null),
+  changed: z.array(z.string().max(60)).max(10).catch(['unreadable']),
+  change: z.string().max(1600).nullish().transform(value => value ?? null),
+  basis: z.enum(['announcement', 'report', 'question']).catch('announcement'),
   sources,
 });
 export const analysisSchema = z.object({
@@ -27,13 +33,24 @@ export const analysisSchema = z.object({
 });
 export type Analysis = z.infer<typeof analysisSchema>;
 export type Finding = z.infer<typeof findingSchema>;
+/** One group's share of a digest period: what its chunks were found to say. */
+export interface DigestGroup { group: string; children: string[]; overviews: string[]; findings: { title: string; detail: string; actionable: boolean; dueAt: string | null }[] }
+export const digestSchema = z.object({
+  actions: z.array(z.object({ who: z.string().max(120).nullable(), text: z.string().min(1).max(500) })).max(40),
+  groups: z.array(z.object({ group: z.number().int(), summary: z.string().min(1).max(700) })).max(40),
+});
+export type Digest = z.infer<typeof digestSchema>;
+/** Something the parents have been told about, and everything they were told. */
+export interface FamilyEvent { id: number; title: string; told: string; children: string[]; dueAt: number | null; createdAt: number; updatedAt: number }
 export const factsSchema = z.object({ facts: z.array(z.object({ key: z.string().min(1).max(120), value: z.string().min(1).max(600) })).max(12) });
 export type Facts = z.infer<typeof factsSchema>;
 export const answerSchema = z.object({ answer: z.string().max(12000), sources: z.array(z.string()).max(30) });
 export type Answer = z.infer<typeof answerSchema>;
 export interface Memory { key: string; value: string; confirmed: number; sources: string; updated_at: number }
 export interface Model {
-  analyze(messages: Message[], context: unknown): Promise<Analysis>;
+  /** `earlier` is what was said before `messages`: it explains them and is not reported on. */
+  analyze(messages: Message[], context: unknown, earlier?: Message[]): Promise<Analysis>;
+  digest(groups: DigestGroup[], context: unknown): Promise<Digest>;
   answer(question: string, messages: Message[], context: unknown): Promise<Answer>;
   searchTerms(question: string): Promise<string[]>;
   extractFacts(comment: string, context: unknown): Promise<Facts>;

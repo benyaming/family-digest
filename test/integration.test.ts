@@ -62,6 +62,21 @@ test('Telegram requires both user and chat allowlists and persists offset with r
   assert.equal(store.memories()[0]!.value, '2А'); assert.equal(store.stats().pendingDelivery, 1);
   assert.equal(store.get('telegram:offset', 0), 4); store.close();
 });
+test('a queued notice withdrawn while an earlier one is being sent does not go out', async () => {
+  const { service, store } = setup();
+  const sent: string[] = [];
+  const request = (async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)).text);
+    // The cancellation is decided while Telegram is still answering for the first message.
+    store.withdraw(7, '111');
+    return Response.json({ ok: true, result: {} });
+  }) as unknown as typeof fetch;
+  store.enqueue('first', '111', 'first', false, true, now);
+  store.enqueue('trip', '111', 'trip tomorrow', false, true, now, undefined, 7);
+  await new Telegram(service, telegramEnv, request).deliver(now);
+  assert.deepEqual(sent, ['first']);
+  store.close();
+});
 test('the group takes requests and broadcasts; configuration only happens in a direct chat', async () => {
   const { service, store } = setup({}, { family: [] });
   const wa = fakeWhatsApp([{ id: 'a@g.us', name: 'כיתה ג3' }]);
@@ -118,7 +133,7 @@ test('quiet hours delay normal alerts but allow urgent notices and direct replie
 test('failed multipart delivery blocks later parts until retry, without starving urgent replies', async () => {
   const { service, store } = setup(); const sent: string[] = [];
   const bot = new Telegram(service, telegramEnv, (async (_url: unknown, init: RequestInit) => { sent.push(JSON.parse(init.body as string).text); return Response.json({ ok: true, result: {} }); }) as typeof fetch);
-  store.enqueue('long', '111', 'A'.repeat(1800) + 'SECOND', false, false, now);
+  store.enqueue('long', '111', 'A'.repeat(3500) + 'SECOND', false, false, now);
   store.db.prepare('UPDATE outbox SET next_at=? WHERE rowid=(SELECT min(rowid) FROM outbox)').run(now + 60000);
   store.enqueue('reply', '111', 'reply', false, true, now);
   await bot.deliver(now); assert.deepEqual(sent, ['reply']); store.close();
@@ -347,7 +362,7 @@ test('an outbox created before the photo column still opens and delivers', () =>
     store.close();
     store = new Store(path);
     assert.equal(store.stats().pendingDelivery, 1);
-    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 6);
+    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 7);
     store.enqueuePhoto('qr', '111', Buffer.from('png').toString('base64'), 'подпись');
     store.enqueueMenu('menu', '111', 'меню', { inline_keyboard: [] }, Date.now(), 'HTML');
     store.enqueue('code', '111', '<code>ABCD</code>', false, true, Date.now(), 'HTML');

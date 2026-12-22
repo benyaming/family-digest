@@ -1,7 +1,9 @@
 import { hash, Store } from './db.js';
 import type { Config, Group } from './config.js';
-import { ReplyError, type Analysis, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
+import { escapeHtml } from './menu.js';
+import { ReplyError, type Analysis, type DigestGroup, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
+const UNREAD = ['image', 'video', 'document', 'audio'];
 /** A unit whose messages changed under it while the model was running. */
 class StaleUnit extends Error {}
 
@@ -75,8 +77,12 @@ export class FamilyService {
   get chatIds() { return this.groups.map(g => g.id); }
   context(group?: Group, now = Date.now()) {
     return { now: new Date(now).toISOString(), timezone: this.config.timezone, language: this.config.language,
-      family: this.family, group, confirmedMemory: this.store.memories().slice(0, 50), alertRules: this.config.alertRules,
-      recentAlerts: this.store.db.prepare('SELECT id,title FROM alerts WHERE created_at>? ORDER BY created_at DESC LIMIT 40').all(now - 7 * 86400000) };
+      family: this.family, group, confirmedMemory: this.store.memories().slice(0, 50), alertRules: this.config.alertRules };
+  }
+  /** Read for every unit, so a notice alerted from one group is known when the next group is read. */
+  private knownEvents(now: number) {
+    return this.store.openEvents(now).map(e => ({ id: `e${e.id}`, title: e.title, told: e.told, children: e.children,
+      toldAt: new Date(e.createdAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() }));
   }
   ingest(messages: IncomingMessage[]) {
     let inserted = 0, ignored = 0;
@@ -101,7 +107,7 @@ export class FamilyService {
   formatSource(message: Message) {
     const group = this.groups.find(g => g.id === message.chat_id)?.name || message.chat_id;
     const date = new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(message.timestamp);
-    return `[${message.id}] ${group} · ${date} · ${message.sender}\n${message.text}`;
+    return `${group} · ${date} · ${message.sender}\n${message.text}`;
   }
   private record(group: Group, analysis: Analysis, now: number) {
     this.store.db.prepare('INSERT INTO analyses(chat_id,created_at,result) VALUES(?,?,?)').run(group.id, now, JSON.stringify(analysis));
@@ -121,21 +127,30 @@ export class FamilyService {
     const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1);
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
     const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
-    const parts = [`Семейная сводка · ${date(from)} — ${date(to)}\nСообщений: ${messages.length}`];
+    const notes: DigestGroup[] = [];
     for (const group of groups) {
       const selected = messages.filter(m => m.chat_id === group.id);
       if (!selected.length) continue;
-      parts.push(`\n${group.name} (${selected.length})`);
+      const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
       for (const chunk of chunkMessages(selected, this.config.chunkCharacters)) {
         const analysis = await this.model.analyze(chunk, this.context(group, to));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
-        parts.push(analysis.overview);
-        const findings = [...analysis.findings].sort((a, b) => ['urgent', 'important', 'routine'].indexOf(a.priority) - ['urgent', 'important', 'routine'].indexOf(b.priority));
-        for (const finding of findings) parts.push(`${finding.actionable ? '☐' : '•'} ${finding.title}: ${finding.detail}\n${finding.sources.map(s => `[${s}]`).join(' ')}`);
+        note.overviews.push(analysis.overview);
+        note.findings.push(...analysis.findings.map(({ title, detail, actionable, dueAt }) => ({ title, detail, actionable, dueAt })));
       }
+      notes.push(note);
     }
+    const parts = [`Сводка · ${date(from)} — ${date(to)}`];
     if (!messages.length) parts.push('За этот период в сохранённой истории сообщений нет.');
-    else parts.push('\nОригинал сообщения: /source ID. Вложения без подписи не прочитаны.');
+    else {
+      const digest = await this.model.digest(notes, this.context(undefined, to));
+      if (digest.actions.length) parts.push('\nСделать', ...digest.actions.map(a => `☐ ${a.who ? `${a.who}: ` : ''}${a.text}`));
+      const told = digest.groups.filter(g => notes[g.group - 1]);
+      if (told.length) parts.push('\nВ группах', ...told.map(g => `• ${notes[g.group - 1]!.group}: ${g.summary}`));
+      if (!digest.actions.length && !told.length) parts.push('Ничего важного.');
+      const unread = messages.filter(m => UNREAD.includes(m.kind)).length;
+      if (unread) parts.push(`\nВложений не прочитано: ${unread}`);
+    }
     return { text: parts.join('\n'), messageCount: messages.length, from, to };
   }
   /**
@@ -184,7 +199,7 @@ export class FamilyService {
             // neither is published until the whole message has been read.
             const analyses: Analysis[] = [];
             for (const fragment of chunkMessages(unit, this.config.chunkCharacters)) {
-              analyses.push(await this.model.analyze([...context, ...fragment], this.context(group, now)));
+              analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.knownEvents(now) }, context));
             }
             this.store.transaction(() => {
               // Selection and alert permission are read here, not captured before the model
@@ -205,12 +220,16 @@ export class FamilyService {
               // what the model called it: the group and the exact revisions it read. Model
               // wording varies between fragments and between attempts and cannot be identity.
               const decision = hash(`${group.id}:${unit.map(m => `${m.id}:${m.revision}`).join(',')}`);
-              const accepted: { finding: Finding; sources: Message[] }[] = [];
+              const accepted: Finding[] = [];
+              const known = new Set(this.knownEvents(now).map(e => e.id));
               const merged = new Set<string>();
+              const latest = (finding: Finding) => unit.findLastIndex(m => finding.sources.includes(m.id));
+              const identity = (finding: Finding) => finding.eventKey.trim().toLocaleLowerCase();
               for (const analysis of analyses) for (const finding of analysis.findings) {
+                // An open question is not news. Whatever settles it will be.
+                if (finding.basis === 'question') continue;
                 if (finding.priority === 'routine' || !finding.actionable || finding.confidence < this.config.alertMinConfidence) continue;
-                const sources = unit.filter(m => finding.sources.includes(m.id));
-                if (!sources.length) continue; // Never alert on old context alone.
+                if (!unit.some(m => finding.sources.includes(m.id))) continue; // Never alert on old context alone.
                 // Compared by day, not by instant: a model given a date with no clock time
                 // answers midnight, and every same-day notice would read as already expired.
                 // An unparseable deadline suppresses nothing — the schema's offset pattern
@@ -221,46 +240,31 @@ export class FamilyService {
                 // Fragments of one long notice often report the same action in different
                 // words. Merging inside this decision keeps that one action; two genuinely
                 // different actions carry different event keys and both survive. This is a
-                // merge within one decision, never a veto on a later one.
-                const action = finding.eventKey.trim().toLocaleLowerCase() || finding.sources.slice().sort().join(',');
+                // merge within one post, never a veto on a later one.
+                const event = finding.event && known.has(finding.event) ? finding.event : null;
+                if (event) { accepted.push({ ...finding, event }); continue; }
+                const action = `${latest(finding)}:${identity(finding) || finding.sources.slice().sort().join(',')}`;
                 if (merged.has(action)) continue;
                 merged.add(action);
-                accepted.push({ finding, sources });
+                accepted.push({ ...finding, event: null });
               }
-              if (!accepted.length) return;
-
-              // Content suppression, scoped to the revision it came from. The same notice
-              // forwarded by a parent is a different message at the same revision and is
-              // suppressed; the same words arriving as a *later* revision — a closure
-              // reinstated, say — carry a different revision and are never vetoed by the
-              // older one. That distinction is the whole point: a repeat is an annoyance,
-              // a silenced reinstatement is a child sent to a school that is shut.
-              const published: { finding: Finding; sources: Message[]; fingerprint: string }[] = [];
-              for (const entry of accepted) {
-                // Scoped by the revisions of the messages this finding actually cites, not by
-                // the unit's highest: an unrelated message being edited must not make a repeat
-                // look new, and editing the cited one must not let a repeat look old. Message
-                // ids stay out, or a forward — a different id carrying the same words — would
-                // never match the notice it copies.
-                const revisions = entry.sources.map(m => m.revision).sort((a, b) => a - b).join(',');
-                const fingerprint = hash(`${group.id}:${revisions}:${entry.finding.title.trim().toLocaleLowerCase()}:${entry.sources.map(m => m.text.trim().replace(/\s+/g, ' ')).sort().join('\n')}`);
-                const repeat = this.store.db.prepare('SELECT id FROM alerts WHERE fingerprint=? AND created_at>?')
-                  .get(fingerprint, now - 2 * 86400000);
-                if (!repeat) published.push({ ...entry, fingerprint });
+              // The model lists what is urgent first; what happened last has to be told last.
+              accepted.sort((a, b) => latest(a) - latest(b));
+              const decided: Finding[] = [];
+              for (const finding of accepted) {
+                // One message for one event, known or new, and one for everything new in one post.
+                const same = decided.findIndex(f => f.event === finding.event && (!!f.event || latest(f) === latest(finding)
+                  || (!!identity(f) && identity(f) === identity(finding))));
+                const first = decided[same];
+                if (!first) decided.push(finding);
+                else if (finding.event) decided[same] = this.followed(first, finding);
+                else if (latest(first) === latest(finding)) decided[same] = this.together(first, finding);
+                // Announced and corrected before anyone was told: the correction leads.
+                else decided[same] = { ...finding, detail: `${finding.detail}\nРаньше: ${first.title}. ${first.detail}` };
               }
-              if (!published.length) return;
-              for (const [ordinal, { finding, fingerprint }] of published.entries()) {
-                this.store.db.prepare('INSERT OR IGNORE INTO alerts VALUES(?,?,?,?)')
-                  .run(hash(`${decision}:${ordinal}`), now, finding.title, fingerprint);
-              }
-              const urgent = published.some(a => a.finding.priority === 'urgent');
-              const body = published.map(({ finding }) => `${finding.priority === 'urgent' ? '🚨' : '🔔'} ${finding.title}\n${finding.detail}`).join('\n\n');
-              const cited = [...new Map(published.flatMap(a => a.sources).map(m => [m.id, m])).values()].slice(0, 2);
-              const originals = cited.map(m => this.formatSource({ ...m, text: m.text.slice(0, 800) + (m.text.length > 800 ? '… (полный текст: /source ' + m.id + ')' : '') })).join('\n\n');
-              const text = `${urgent ? '🚨 Срочно' : '🔔 Важно'} · ${current.name}\n${body}\n\nИсточник:\n${originals}`;
               // Keyed by the decision, so re-running a unit that never committed cannot
               // deliver the same notice twice.
-              for (const recipient of this.recipients) this.store.enqueue(`alert:${decision}`, recipient, text, false, urgent, now);
+              for (const [ordinal, finding] of decided.entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
             });
           } catch (error) {
             // A unit that lost its race is not a failure worth reporting: its messages are
@@ -272,6 +276,84 @@ export class FamilyService {
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');
     } finally { this.analyzing = false; }
   }
+  /** What a finding changes about a known event, or nothing when the model plainly said so. */
+  private changeIn(finding: Finding) {
+    return finding.change?.trim() || (finding.changed.length ? finding.detail : '');
+  }
+  /** Two findings about one known event, read as one: the later facts under the later headline. */
+  private followed(first: Finding, next: Finding): Finding {
+    const changes = [this.changeIn(first), this.changeIn(next)].filter(Boolean);
+    const told = this.changeIn(next) ? next : first;
+    return { ...told, change: changes.join(' ') || null, dueAt: next.dueAt ?? first.dueAt,
+      priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : told.priority,
+      basis: [first, next].some(f => f.basis === 'report') ? 'report' : told.basis };
+  }
+  /** Two new things from one post: a teacher's list of tasks is one message, not one per task. */
+  private together(first: Finding, next: Finding): Finding {
+    return { ...first, detail: `${first.detail}\n• ${next.title}. ${next.detail}`,
+      dueAt: [first.dueAt, next.dueAt].filter(at => at !== null).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
+      priority: next.priority === 'urgent' ? 'urgent' : first.priority };
+  }
+  /**
+   * Tells the parents about a finding, unless they already know. Silence needs a positive
+   * match: the model tied the finding to an event they were told about and named no change,
+   * and that event already covers this group's children. Anything short of that is sent,
+   * because a repeat is an annoyance and a silenced cancellation is a child at a shut school.
+   */
+  private tell(group: Group, finding: Finding, key: string, now: number) {
+    const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
+    const dueAt = Number.isFinite(due) ? due : null;
+    const urgent = finding.priority === 'urgent';
+    const names = (children: string[]) => children.map(c => c.split('/')[0]!.trim()).join(', ');
+    const send = (recipient: string, eventId: number, who: string, title: string, lines: string[], loud: boolean) =>
+      this.store.enqueue(`${key}:${eventId}`, recipient, `${loud ? '🚨' : '🔔'} <b>${escapeHtml(`${who ? `${who}: ` : ''}${title}`)}</b>\n${escapeHtml(lines.join('\n'))}`, false, loud, now, 'HTML', eventId);
+    const hearsay = finding.basis === 'report' ? '\nСо слов родителей.' : '';
+    const detail = `${finding.detail}${hearsay}`;
+    const known = this.store.openEvents(now).find(e => `e${e.id}` === finding.event
+      // Last week's practice is not this week's, whatever the model matched.
+      && !(e.dueAt && dueAt && this.day(e.dueAt) < this.day(now) && this.day(e.dueAt) !== this.day(dueAt)));
+    // A group with nobody assigned speaks to the whole family.
+    const audience = group.children.length ? group.children : this.family.map(kid => kid.name);
+    if (!known) {
+      const id = this.store.addEvent({ title: finding.title, told: `${finding.title}. ${detail}`, children: audience, dueAt }, now);
+      for (const recipient of this.recipients) send(recipient, id, names(audience), finding.title, [detail], urgent);
+      return;
+    }
+    const added = audience.filter(c => !known.children.includes(c));
+    const change = this.changeIn(finding);
+    const before = known.told;
+    const others = known.children.filter(c => !audience.includes(c));
+    if (change && others.length) {
+      // A strike called off in the kindergarten says nothing about the school: from here on
+      // these are two events, and what is still queued goes on for the children it still fits.
+      const id = this.store.addEvent({ title: finding.title, told: `${before}\nИзменилось: ${change}${hearsay}`.slice(-3000), children: audience, dueAt: dueAt ?? known.dueAt }, now);
+      this.store.updateEvent({ ...known, children: others }, now);
+      for (const recipient of this.recipients) {
+        const withdrawn = this.store.withdraw(known.id, recipient);
+        if (withdrawn) send(recipient, known.id, names(others), known.title, [before], withdrawn.urgent);
+        send(recipient, id, names(audience), finding.title, withdrawn ? [`${change}${hearsay}`, `Раньше: ${before}`] : [`Изменилось: ${change}${hearsay}`], urgent);
+      }
+      return;
+    }
+    known.children.push(...added);
+    if (change) {
+      known.told = `${before}\nИзменилось: ${change}${hearsay}`.slice(-3000);
+      // The headline follows the facts: "trip tomorrow" must not sit over its own cancellation.
+      known.title = finding.title;
+      known.dueAt = dueAt ?? known.dueAt;
+    }
+    this.store.updateEvent(known, now);
+    if (!change && !added.length) return;
+    for (const recipient of this.recipients) {
+      // In its own words: the other class may have been asked for less, or for more.
+      if (!change) { send(recipient, known.id, `Также ${names(added)}`, finding.title, [detail], urgent); continue; }
+      // What is still queued is out of date. It leaves with its replacement, which then has
+      // to stand on its own: this parent has not read the original.
+      const withdrawn = this.store.withdraw(known.id, recipient);
+      send(recipient, known.id, names(known.children), known.title,
+        withdrawn ? [`${change}${hearsay}`, `Раньше: ${before}`] : [`Изменилось: ${change}${hearsay}`], urgent || !!withdrawn?.urgent);
+    }
+  }
   async ask(question: string) {
     const terms = await this.model.searchTerms(question);
     const found = new Map<string, Message>();
@@ -282,7 +364,7 @@ export class FamilyService {
     const selected = chunks[0] || [];
     const result = await this.model.answer(question, selected, this.context());
     const sources = result.sources.map(id => this.store.source(id, this.chatIds)).filter((m): m is Message => !!m);
-    return { ...result, sources, text: `${result.answer}${sources.length ? '\n\nИсточники:\n' + sources.map(m => this.formatSource(m)).join('\n\n') : ''}${chunks.length > 1 ? '\nПоказана часть найденных сообщений. Уточните запрос для более точного поиска.' : ''}` };
+    return { ...result, sources, text: `${result.answer}${chunks.length > 1 ? '\nПоказана часть найденных сообщений. Уточните запрос для более точного поиска.' : ''}` };
   }
   topics(query = '') {
     const rows = this.store.db.prepare('SELECT chat_id,created_at,result FROM analyses ORDER BY created_at DESC LIMIT 100').all();

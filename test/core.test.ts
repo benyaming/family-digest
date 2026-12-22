@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../src/db.js';
+import { Store, splitText } from '../src/db.js';
+import { JsonModel } from '../src/llm.js';
+import { findingSchema, type Analysis, type Message } from '../src/types.js';
 import { chunkMessages, isQuiet } from '../src/service.js';
 import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
 import { DEFAULT_CONNECTION_CONFIG } from '@whiskeysockets/baileys';
 import { extractText, sqliteAuth, readOnlySocket, WhatsAppWriteBlocked, WhatsApp } from '../src/whatsapp.js';
-import { setup, fixture, now, group, analysis } from './helpers.js';
+import { setup, fixture, now, group, analysis, recognise } from './helpers.js';
 
 test('only selected groups are stored; retries are idempotent and imports never become live', () => {
   const { service, store } = setup();
@@ -110,10 +112,12 @@ test('summary explicitly rejects oversized periods instead of omitting messages'
 test('Russian questions retrieve Hebrew originals and retain source metadata', async () => {
   const { service, store } = setup(); service.ingest([fixture('a')]);
   const result = await service.ask('Когда экскурсия?');
-  assert.equal(result.sources.length, 1); assert.match(result.text, /טיול/); assert.match(result.text, /Завтра/); store.close();
+  assert.equal(result.sources.length, 1); assert.match(result.sources[0]!.text, /טיול/); assert.match(result.text, /Завтра/);
+  // The original is for the caller; the reply itself quotes nothing and carries no ids.
+  assert.doesNotMatch(result.text, /טיול/); assert.ok(!result.text.includes(result.sources[0]!.id)); store.close();
 });
 test('live analysis alerts both parents once; backfill, stale messages and duplicate events do not flood', async () => {
-  const { service, store } = setup();
+  const { service, store } = setup({ analyze: async (messages, context) => recognise(analysis(messages), context) });
   service.ingest([fixture('live'), fixture('history', { historical: true }), fixture('stale', { timestamp: now - 2 * 86400000 })]);
   await service.analyzePending(now); assert.equal(store.stats().pendingDelivery, 2);
   service.ingest([fixture('forward')]); await service.analyzePending(now);
@@ -124,7 +128,7 @@ test('two distinct actionable items in one notice are both retained', async () =
     const a = analysis(messages); a.findings.push({ ...a.findings[0]!, title: 'Оплатить автобус', eventKey: 'bus-payment-2026-09-08' }); return a;
   } });
   service.ingest([fixture('live')]); await service.analyzePending(now);
-  // One notice, one decision: a message each, carrying both actions rather than two alerts.
+  // One post, one message for each parent, carrying both actions.
   assert.equal(store.stats().pendingDelivery, 2);
   const sent = (store.db.prepare('SELECT text FROM outbox').all() as any[]).map(r => r.text).join('\n');
   assert.match(sent, /Подготовиться к экскурсии/); assert.match(sent, /Оплатить автобус/);
@@ -291,30 +295,32 @@ test('a correction to an event still alerts after the original notice was sent',
     { title: 'Экскурсия завтра', detail: 'Взять воду.', text: 'מחר טיול, להביא מים' },
     { title: 'Экскурсия отменена', detail: 'Поездка отменена.', text: 'הטיול מחר מבוטל' },
   ];
-  let step = 0;
-  const { service, store } = setup({ analyze: async messages => ({
-    overview: '', memories: [],
-    // The prompt tells the model to reuse an event's identity for follow-ups, so a
-    // cancellation arrives under the same eventKey and the same day as the notice it undoes.
-    findings: [{ title: notices[step]!.title, detail: notices[step]!.detail, priority: 'important' as const,
-      actionable: true, confidence: 0.95, eventKey: 'class-trip-2026-09-08',
-      dueAt: '2026-09-08T07:00:00+03:00', sources: [messages.at(-1)!.id] }],
-  }) });
+  let step = 0, changed: string[] = [];
+  const { service, store } = setup({ analyze: async (messages, context) => {
+    // The prompt tells the model to name the known event for follow-ups, so a cancellation
+    // arrives against the notice it undoes and a repeat arrives with nothing changed.
+    const a = analysis(messages);
+    Object.assign(a.findings[0]!, { title: notices[step]!.title, detail: notices[step]!.detail,
+      event: knownOf(context)[0]?.id ?? null, changed, change: changed.length ? notices[step]!.detail : null });
+    return a;
+  } });
   service.ingest([fixture('notice', { text: notices[0]!.text })]);
   await service.analyzePending(now);
   assert.equal(store.stats().pendingDelivery, 2, 'the original notice alerts both parents');
 
-  step = 1;
+  markSent(store);
+  step = 1; changed = ['cancelled'];
   service.ingest([fixture('correction', { text: notices[1]!.text, timestamp: now - 30000 })]);
   await service.analyzePending(now);
-  assert.equal(store.stats().pendingDelivery, 4, 'the cancellation must reach them too');
+  assert.equal(store.stats().pendingDelivery, 2, 'the cancellation must reach them too');
+  assert.equal(outbox(store).length, 4);
   assert.match(store.db.prepare('SELECT text FROM outbox ORDER BY rowid DESC LIMIT 1').get()!.text as string, /отменена/);
 
-  // The same notice arriving twice is still suppressed: identity plus content, not identity alone.
-  step = 0;
+  // The same notice arriving twice is still suppressed: a known event with nothing changed.
+  step = 0; changed = [];
   service.ingest([fixture('repeat', { text: notices[0]!.text, timestamp: now - 20000 })]);
   await service.analyzePending(now);
-  assert.equal(store.stats().pendingDelivery, 4, 'an identical repeat is still deduplicated');
+  assert.equal(outbox(store).length, 4, 'an identical repeat is still deduplicated');
   store.close();
 });
 test('closing a WhatsApp session disowns it, so it cannot reconnect into the next link', () => {
@@ -550,7 +556,8 @@ test('a notice due today is not treated as already expired', async () => {
     overview: '', memories: [],
     // A model given a date and no clock time answers midnight.
     findings: [{ title: 'Забрать в 12:00', detail: 'Раньше обычного.', priority: 'urgent' as const,
-      actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: midnightToday, sources: [messages.at(-1)!.id] }],
+      actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: midnightToday, sources: [messages.at(-1)!.id],
+      event: null, changed: [], change: null, basis: 'announcement' as const }],
   }) });
   service.ingest([fixture('pickup')]);
   await service.analyzePending(now);
@@ -583,7 +590,8 @@ test('a deadline the schema accepts but no clock can read suppresses nothing and
   const { service, store } = setup({ analyze: async messages => ({
     overview: '', memories: [],
     findings: [{ title: 'Забрать раньше', detail: 'Сегодня в 12:00.', priority: 'urgent' as const,
-      actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: unreadable, sources: [messages.at(-1)!.id] }],
+      actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: unreadable, sources: [messages.at(-1)!.id],
+      event: null, changed: [], change: null, basis: 'announcement' as const }],
   }) });
   service.ingest([fixture('pickup')]);
   // It must not throw out of the transaction and abandon the whole group's chunk.
@@ -599,9 +607,11 @@ test('a long notice is one decision: an action in its first part and another in 
     const source = messages.at(-1)!.id;
     // The same message, read in fragments. Two unrelated actions, far apart in the text.
     if (call === 1) return { overview: '', memories: [], findings: [{ title: 'Забрать в 12:00', detail: 'Раньше обычного.',
-      priority: 'urgent' as const, actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: null, sources: [source] }] };
+      priority: 'urgent' as const, actionable: true, confidence: 0.95, eventKey: 'pickup', dueAt: null, sources: [source],
+      event: null, changed: [], change: null, basis: 'announcement' as const }] };
     if (call === 5) return { overview: '', memories: [], findings: [{ title: 'Оплатить автобус', detail: '50 шекелей.',
-      priority: 'important' as const, actionable: true, confidence: 0.95, eventKey: 'bus', dueAt: null, sources: [source] }] };
+      priority: 'important' as const, actionable: true, confidence: 0.95, eventKey: 'bus', dueAt: null, sources: [source],
+      event: null, changed: [], change: null, basis: 'announcement' as const }] };
     return { overview: '', memories: [], findings: [] };
   } }, { chunkCharacters: 4000 });
   service.ingest([fixture('long', { text: 'א'.repeat(15000) })]);
@@ -624,13 +634,14 @@ test('a unit that fails partway publishes nothing, and its retry publishes once'
     return { overview: '', memories: [], findings: [{
       title: attempt === 0 ? 'Экскурсия завтра' : 'Завтра экскурсия для класса',
       detail: 'Взять воду.', priority: 'important' as const, actionable: true, confidence: 0.95,
-      eventKey: attempt === 0 ? 'trip' : 'class-trip', dueAt: null, sources: [source] }] };
+      eventKey: attempt === 0 ? 'trip' : 'class-trip', dueAt: null, sources: [source],
+      event: null, changed: [], change: null, basis: 'announcement' as const }] };
   } }, { chunkCharacters: 4000 });
   service.ingest([fixture('long', { text: 'א'.repeat(15000) })]);
 
   await assert.rejects(service.analyzePending(now));
   assert.equal(store.stats().pendingDelivery, 0, 'a half-read notice publishes nothing');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM alerts').get()!.n, 0);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM events').get()!.n, 0);
   assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 0, 'and records nothing');
   assert.equal(store.stats().pendingAnalysis, 1, 'the message stays pending');
 
@@ -678,6 +689,354 @@ test('an already completed message cannot be completed twice', () => {
   assert.equal(store.completeUnit(store.pending([group]).map(m => ({ id: m.id, revision: m.revision }))), true);
   store.close();
 });
+function knownOf(context: unknown) { return (context as { knownEvents?: { id: string; title: string; told: string }[] }).knownEvents ?? []; }
+function outbox(store: Store) {
+  return store.db.prepare('SELECT chat_id,text,parse_mode,sent_at FROM outbox ORDER BY rowid').all() as unknown as
+    { chat_id: string; text: string; parse_mode: string | null; sent_at: number | null }[];
+}
+function markSent(store: Store, chatId?: string) {
+  store.db.prepare('UPDATE outbox SET sent_at=? WHERE sent_at IS NULL AND chat_id=coalesce(?,chat_id)').run(now, chatId ?? null);
+}
+const second = 'second@g.us';
+const twoChildren = { groups: [{ id: group, name: 'Класс', children: ['А'] }, { id: second, name: 'Сад', children: ['Б'] }],
+  family: [{ name: 'А', context: '' }, { name: 'Б', context: '' }] };
+const cancellation = { title: 'Экскурсия отменена', detail: 'Не приходить с рюкзаком.', changed: ['cancelled'], change: 'Поездка отменена.' };
+/** The notice first; anything read once it is known is its cancellation. */
+async function noticeThenCancellation(messages: Message[], context: unknown): Promise<Analysis> {
+  const a = analysis(messages), known = knownOf(context)[0];
+  if (known) Object.assign(a.findings[0]!, { event: known.id, ...cancellation });
+  return a;
+}
+/** Alerts once, has the parents receive it, then reads a follow-up whose findings `reply` shapes. */
+async function followUp(reply: (a: Analysis, event: string) => void) {
+  const { service, store } = setup({ analyze: async (messages, context) => {
+    const a = analysis(messages), known = knownOf(context)[0];
+    if (known) reply(a, known.id);
+    return a;
+  } });
+  service.ingest([fixture('notice')]);
+  await service.analyzePending(now);
+  markSent(store);
+  service.ingest([fixture('followup', { text: 'עדכון לגבי הטיול', timestamp: now - 30000 })]);
+  await service.analyzePending(now);
+  return { store, added: outbox(store).filter(r => r.sent_at === null) };
+}
+
+test('follow-up talk about a known event is silent, in its own group and in the same child’s other group', async () => {
+  const { service, store } = setup({ analyze: async (messages, context) => recognise(analysis(messages), context) },
+    { groups: [{ id: group, name: 'Класс', children: ['А'] }, { id: second, name: 'Родители', children: ['А'] }], family: [{ name: 'А', context: '' }] });
+  service.ingest([fixture('notice')]);
+  await service.analyzePending(now);
+  markSent(store);
+  service.ingest([fixture('followup', { text: 'אז מחר טיול?', timestamp: now - 30000 })]);
+  await service.analyzePending(now);
+  service.ingest([fixture('forwarded', { chatId: second })]);
+  await service.analyzePending(now);
+  assert.equal(outbox(store).length, 2);
+  assert.equal(store.stats().pendingAnalysis, 0);
+  store.close();
+});
+test('a known notice in another child’s group sends one "Также" message, and then nothing', async () => {
+  const { service, store } = setup({ analyze: async (messages, context) => recognise(analysis(messages), context) }, twoChildren);
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now);
+  markSent(store);
+  service.ingest([fixture('b', { chatId: second })]);
+  await service.analyzePending(now);
+  const added = outbox(store).filter(r => r.sent_at === null);
+  assert.equal(added.length, 2);
+  for (const row of added) assert.match(row.text, /<b>Также Б: Подготовиться к экскурсии<\/b>/);
+  markSent(store);
+  service.ingest([fixture('c', { chatId: second, timestamp: now - 20000 })]);
+  await service.analyzePending(now);
+  assert.equal(outbox(store).length, 4);
+  store.close();
+});
+test('a change sends only the change, under the new title, and the event remembers it', async () => {
+  const { service, store } = setup({ analyze: noticeThenCancellation });
+  service.ingest([fixture('notice')]);
+  await service.analyzePending(now);
+  markSent(store);
+  service.ingest([fixture('cancel', { text: 'הטיול מבוטל', timestamp: now - 30000 })]);
+  await service.analyzePending(now);
+  const added = outbox(store).filter(r => r.sent_at === null);
+  assert.equal(added.length, 2);
+  for (const row of added) {
+    assert.match(row.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nИзменилось: Поездка отменена\.$/);
+    assert.doesNotMatch(row.text, /Взять воду|рюкзаком|Раньше/);
+  }
+  const event = store.openEvents(now)[0]!;
+  assert.equal(event.title, 'Экскурсия отменена');
+  assert.match(event.told, /Взять воду[\s\S]*Изменилось: Поездка отменена\./);
+  store.close();
+});
+test('a cancellation overtaking a queued original replaces it only for whoever has not received it', async () => {
+  const { service, store } = setup({ analyze: noticeThenCancellation });
+  service.ingest([fixture('notice')]);
+  await service.analyzePending(now);
+  markSent(store, '111');
+  service.ingest([fixture('cancel', { text: 'הטיול מבוטל', timestamp: now - 30000 })]);
+  await service.analyzePending(now);
+  const rows = outbox(store);
+  const to = (chat: string) => rows.filter(r => r.chat_id === chat);
+  // Not yet told: the original is gone and the replacement stands on its own.
+  assert.equal(to('222').length, 1);
+  assert.match(to('222')[0]!.text, /Поездка отменена\.\nРаньше: Подготовиться к экскурсии\. Взять воду/);
+  // Already told: the original stays as history and only the change follows.
+  assert.equal(to('111').length, 2);
+  assert.match(to('111')[1]!.text, /Изменилось: Поездка отменена\./);
+  assert.doesNotMatch(to('111')[1]!.text, /Раньше/);
+  store.close();
+});
+test('silence needs an empty list of changes and no change text', async () => {
+  const cases: [string, Record<string, unknown>, RegExp | null][] = [
+    ['nothing changed', { changed: [], change: null }, null],
+    ['changed is missing', { changed: undefined, change: null }, /Изменилось: Взять воду/],
+    ['changed is malformed', { changed: 'cancelled', change: null }, /Изменилось: Взять воду/],
+    ['change text beside an empty list', { changed: [], change: 'Выезд в 9:00.' }, /Изменилось: Выезд в 9:00\./],
+  ];
+  for (const [name, fields, expected] of cases) {
+    // Through the schema, as a real reply goes.
+    const { store, added } = await followUp((a, event) => { a.findings[0] = findingSchema.parse({ ...a.findings[0]!, event, ...fields }); });
+    assert.equal(added.length, expected ? 2 : 0, name);
+    if (expected) assert.match(added[0]!.text, expected, name);
+    store.close();
+  }
+});
+test('a reminder and a cancellation of one known event in one reply are both processed', async () => {
+  const { store, added } = await followUp((a, event) => {
+    const reminder = { ...a.findings[0]!, event };
+    a.findings = [reminder, { ...reminder, ...cancellation }];
+  });
+  assert.equal(added.length, 2);
+  for (const row of added) assert.match(row.text, /Изменилось: Поездка отменена\./);
+  store.close();
+});
+test('a change from one child’s group speaks only for that child and leaves the queued notice of the other', async () => {
+  const { service, store } = setup({ analyze: async (messages, context) =>
+    messages.at(-1)!.external_id === 'cancel' ? noticeThenCancellation(messages, context) : recognise(analysis(messages), context) }, twoChildren);
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now);
+  service.ingest([fixture('b', { chatId: second })]);
+  await service.analyzePending(now);
+  service.ingest([fixture('cancel', { chatId: second, text: 'הטיול מבוטל', timestamp: now - 30000 })]);
+  await service.analyzePending(now);
+  for (const chat of ['111', '222']) {
+    const queued = outbox(store).filter(r => r.chat_id === chat).map(r => r.text);
+    assert.equal(queued.length, 2);
+    // The other child's notice is still on its way, and now names only that child.
+    assert.match(queued[0]!, /<b>А: Подготовиться к экскурсии<\/b>/);
+    assert.doesNotMatch(queued[0]!, /отменена/);
+    assert.match(queued[1]!, /<b>Б: Экскурсия отменена<\/b>\nПоездка отменена\.\nРаньше: /);
+  }
+  // From here on these are two events, and only one of them was cancelled.
+  const events = store.openEvents(now).sort((a, b) => a.id - b.id);
+  assert.deepEqual(events.map(e => e.children), [['А'], ['Б']]);
+  assert.doesNotMatch(events[0]!.told, /отменена/);
+  assert.match(events[1]!.told, /Изменилось: Поездка отменена\./);
+  store.close();
+});
+test('what was told starts with the title, and a change heard from parents says so', async () => {
+  const { store, added } = await followUp((a, event) => { Object.assign(a.findings[0]!, { event, ...cancellation, basis: 'report' }); });
+  assert.match(added[0]!.text, /Изменилось: Поездка отменена\.\nСо слов родителей\./);
+  assert.match(store.openEvents(now)[0]!.told, /^Подготовиться к экскурсии\. Взять воду[\s\S]*Поездка отменена\.\nСо слов родителей\./);
+  store.close();
+});
+test('an event id the model made up is treated as a new event and alerts', async () => {
+  const { service, store } = setup({ analyze: async messages => {
+    const a = analysis(messages); a.findings[0]!.event = 'e42'; return a;
+  } });
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now);
+  assert.equal(store.stats().pendingDelivery, 2);
+  assert.equal(store.openEvents(now).length, 1);
+  store.close();
+});
+test('a match to an event whose day has passed, for another day, is a new event', async () => {
+  let dueAt = '2026-09-08T07:00:00+03:00';
+  const { service, store } = setup({ analyze: async (messages, context) => {
+    const a = recognise(analysis(messages), context); a.findings[0]!.dueAt = dueAt; return a;
+  } });
+  service.ingest([fixture('first')]);
+  await service.analyzePending(now);
+  markSent(store);
+  const later = now + 2 * 86400000;
+  dueAt = '2026-09-15T07:00:00+03:00';
+  service.ingest([fixture('next-week', { timestamp: later - 60000 })]);
+  await service.analyzePending(later);
+  assert.equal(store.stats().pendingDelivery, 2);
+  assert.equal(store.openEvents(later).length, 2);
+  store.close();
+});
+test('an open question never alerts', async () => {
+  const { service, store } = setup({ analyze: async messages => {
+    const a = analysis(messages); a.findings[0]!.basis = 'question'; return a;
+  } });
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now);
+  assert.equal(outbox(store).length, 0);
+  assert.equal(store.openEvents(now).length, 0);
+  store.close();
+});
+test('markup characters in a title are escaped in the HTML alert', async () => {
+  const { service, store } = setup({ analyze: async messages => {
+    const a = analysis(messages); a.findings[0]!.title = 'Группа <2> & сад'; return a;
+  } });
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now);
+  const [row] = outbox(store);
+  assert.equal(row!.parse_mode, 'HTML');
+  assert.ok(row!.text.includes('Группа &lt;2&gt; &amp; сад'), row!.text);
+  assert.ok(!row!.text.includes('<2>'));
+  store.close();
+});
+test('splitText cuts at line breaks, loses nothing but separators and never splits a surrogate pair', () => {
+  const lines = Array.from({ length: 40 }, (_, i) => `строка ${i} 😀`).join('\n');
+  const parts = splitText(lines, 100);
+  assert.ok(parts.length > 1);
+  assert.equal(parts.join('\n'), lines, 'every cut fell on a line break');
+  const mixed = `${'слово '.repeat(50)}${'😀'.repeat(120)}\n${'x'.repeat(250)}`;
+  for (const max of [99, 100, 101]) {
+    const pieces = splitText(mixed, max);
+    assert.equal(pieces.join('').replace(/[\n ]/g, ''), mixed.replace(/[\n ]/g, ''));
+    for (const piece of pieces) {
+      assert.ok(piece.length <= max, `${piece.length} > ${max}`);
+      assert.ok(!/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(piece), 'no half of a surrogate pair');
+    }
+  }
+});
+test('a version 6 database drops the alerts table and keeps its messages and queue', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'family-v6-'));
+  try {
+    const path = join(dir, 'state.sqlite');
+    let store = new Store(path);
+    store.insert(fixture('kept'));
+    store.db.exec(`DROP TABLE events; DROP TABLE outbox;
+      CREATE TABLE outbox (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
+        urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT);
+      CREATE TABLE alerts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, title TEXT NOT NULL, fingerprint TEXT NOT NULL);
+      CREATE INDEX alerts_fingerprint ON alerts(fingerprint, created_at);
+      INSERT INTO outbox(id,chat_id,text,silent,created_at) VALUES('queued','111','в очереди',0,1);
+      PRAGMA user_version=6`);
+    store.close();
+    store = new Store(path);
+    assert.equal(store.stats().messages, 1);
+    assert.equal(store.stats().pendingAnalysis, 1);
+    assert.equal(store.stats().pendingDelivery, 1);
+    assert.ok((store.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[]).some(c => c.name === 'event_id'));
+    assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='alerts'").get()!.n, 0);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 7);
+    store.close();
+  } finally { rmSync(dir, { recursive: true }); }
+});
+test('an invented source beside a real one is dropped; a claim with only invented ones is refused', async () => {
+  const { service, store } = setup();
+  service.ingest([fixture('a')]);
+  const messages = store.messages(0, now, [group]);
+  const model = (sources: string[]) => new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true }, (async () => {
+    const a = analysis(messages); a.findings[0]!.sources = sources;
+    return Response.json({ choices: [{ message: { content: JSON.stringify(a) }, finish_reason: 'stop' }] });
+  }) as typeof fetch);
+  const result = await model([messages[0]!.id, 'fabricated']).analyze(messages, {});
+  assert.deepEqual(result.findings[0]!.sources, [messages[0]!.id]);
+  await assert.rejects(model(['fabricated']).analyze(messages, {}), /unknown source/);
+  store.close();
+});
+test('the digest lists actions and groups without message ids, and counts only unread attachments', async () => {
+  const { service, store } = setup();
+  service.ingest([fixture('a', { historical: true })]);
+  const plain = (await service.summarize(now - 3600000, now)).text;
+  assert.match(plain, /Сделать\n☐ Подготовиться к экскурсии/);
+  assert.match(plain, /В группах\n• Класс: Завтра экскурсия\./);
+  assert.doesNotMatch(plain, /Вложений/);
+  service.ingest([fixture('photo', { historical: true, kind: 'image' }), fixture('voice', { historical: true, kind: 'audio' })]);
+  const unread = (await service.summarize(now - 3600000, now)).text;
+  assert.match(unread, /Вложений не прочитано: 2/);
+  for (const m of store.messages(0, now, [group])) assert.ok(!unread.includes(m.id));
+  store.close();
+});
+test('two posts read together stay two messages', async () => {
+  const { service, store } = setup({ analyze: async messages => ({ overview: '', memories: [], findings: messages.map((m, i) => ({
+    ...analysis(messages).findings[0]!, title: `Дело ${i}`, eventKey: `task-${i}`, sources: [m.id] })) }) });
+  service.ingest([fixture('a', { timestamp: now - 50000 }), fixture('b', { timestamp: now - 40000 })]);
+  await service.analyzePending(now);
+  assert.equal(store.stats().pendingDelivery, 4, 'two posts for each of two parents');
+  assert.equal(store.openEvents(now).length, 2);
+  store.close();
+});
+test('earlier messages reach the model apart from the new ones, and a finding about them alone is not sent', async () => {
+  const calls: { fresh: string[]; earlier: string[] }[] = [];
+  const { service, store } = setup({ analyze: async (messages, _context, earlier = []) => {
+    calls.push({ fresh: messages.map(m => m.external_id), earlier: earlier.map(m => m.external_id) });
+    return calls.length === 1 ? { overview: '', memories: [], findings: [] } : analysis(earlier);
+  } });
+  service.ingest([fixture('old', { timestamp: now - 600000 })]); await service.analyzePending(now);
+  service.ingest([fixture('new')]); await service.analyzePending(now);
+  assert.deepEqual(calls, [{ fresh: ['old'], earlier: [] }, { fresh: ['new'], earlier: ['old'] }]);
+  assert.equal(store.stats().pendingDelivery, 0);
+  store.close();
+});
+test('two changes of one event in one reply are one message, told in the order they were said', async () => {
+  let step = 0;
+  const { service, store } = setup({ analyze: async messages => {
+    const base = analysis(messages).findings[0]!;
+    if (!step++) return { overview: '', memories: [], findings: [base] };
+    const [moved, off] = messages.map(m => m.id);
+    // The model puts what is urgent first; the cancellation was nevertheless said last.
+    return { overview: '', memories: [], findings: [
+      { ...base, title: 'Экскурсия отменена', priority: 'urgent' as const, event: 'e1', changed: ['cancelled'], change: 'Экскурсии не будет.', sources: [off!] },
+      { ...base, title: 'Экскурсия в 09:00', event: 'e1', changed: ['time'], change: 'Выезд в 09:00.', sources: [moved!] }] };
+  } });
+  service.ingest([fixture('trip')]); await service.analyzePending(now);
+  store.db.prepare('UPDATE outbox SET sent_at=?').run(now);
+  service.ingest([fixture('moved', { timestamp: now - 30000 }), fixture('off', { timestamp: now - 20000 })]);
+  await service.analyzePending(now);
+  const sent = store.db.prepare('SELECT text,urgent FROM outbox WHERE sent_at IS NULL').all() as { text: string; urgent: number }[];
+  assert.equal(sent.length, 2, 'one message for each parent');
+  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nИзменилось: Выезд в 09:00\. Экскурсии не будет\./);
+  assert.equal(sent[0]!.urgent, 1);
+  store.close();
+});
+test('a notice and its cancellation read together are one message that leads with the cancellation', async () => {
+  const { service, store } = setup({ analyze: async messages => ({ overview: '', memories: [], findings: messages.map((m, i) => ({
+    ...analysis(messages).findings[0]!, title: i ? 'Экскурсия отменена' : 'Экскурсия завтра', detail: i ? 'Дети учатся как обычно.' : 'Взять воду.',
+    priority: i ? 'urgent' as const : 'important' as const, sources: [m.id] })).reverse() }) });
+  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
+  await service.analyzePending(now);
+  const sent = outbox(store);
+  assert.equal(sent.length, 2, 'one message for each parent');
+  assert.match(sent[0]!.text, /^🚨 <b>Ребёнок: Экскурсия отменена<\/b>\nДети учатся как обычно\.\nРаньше: Экскурсия завтра\. Взять воду\.$/);
+  store.close();
+});
+test('another child is told in the words of their own group, not in those still queued for the first', async () => {
+  const { service, store } = setup({ analyze: async (messages, context) => {
+    const known = (context as { knownEvents: { id: string }[] }).knownEvents[0]?.id ?? null;
+    return { overview: '', memories: [], findings: [{ ...analysis(messages).findings[0]!, event: known,
+      title: known ? 'Белая рубашка завтра' : 'Белая рубашка и 40 шекелей', detail: known ? 'Прийти в белом.' : 'Прийти в белом, сдать 40 шекелей.' }] };
+  } }, twoChildren);
+  service.ingest([fixture('a'), fixture('b', { chatId: second })]);
+  await service.analyzePending(now);
+  const texts = outbox(store).filter(r => r.chat_id === '111').map(r => r.text);
+  assert.equal(texts.length, 2);
+  assert.match(texts[0]!, /<b>А: Белая рубашка и 40 шекелей/);
+  assert.match(texts[1]!, /<b>Также Б: Белая рубашка завтра/); assert.doesNotMatch(texts[1]!, /40/);
+  store.close();
+});
+test('a notice from a group with nobody assigned covers every child, and one child’s change leaves the others’', async () => {
+  const { service, store } = setup({ analyze: async (messages, context) => {
+    const known = (context as { knownEvents: { id: string }[] }).knownEvents[0]?.id ?? null;
+    return { overview: '', memories: [], findings: [{ ...analysis(messages).findings[0]!, event: known, title: known ? 'Поездка отменена' : 'Поездка завтра',
+      changed: known ? ['cancelled'] : [], change: known ? 'Поездки не будет.' : null }] };
+  } }, { ...twoChildren, groups: [{ id: group, name: 'Вся школа' }, { id: second, name: 'Сад', children: ['Б'] }] });
+  service.ingest([fixture('all')]); await service.analyzePending(now);
+  assert.match(outbox(store)[0]!.text, /<b>А, Б: Поездка завтра/);
+  service.ingest([fixture('off', { chatId: second })]); await service.analyzePending(now);
+  const texts = outbox(store).filter(r => r.chat_id === '111').map(r => r.text);
+  assert.equal(texts.length, 2);
+  assert.match(texts[0]!, /<b>А: Поездка завтра/); assert.match(texts[1]!, /<b>Б: Поездка отменена/);
+  store.close();
+});
 test('five fragments reporting one action produce one alert, not five', async () => {
   let call = 0;
   const { service, store } = setup({ analyze: async messages => {
@@ -685,37 +1044,45 @@ test('five fragments reporting one action produce one alert, not five', async ()
     // The same action, worded differently by every fragment — which is what the model does.
     return { overview: '', memories: [], findings: [{ title: `Экскурсия, вариант ${call}`,
       detail: 'Взять воду.', priority: 'important' as const, actionable: true, confidence: 0.95,
-      eventKey: 'class-trip-2026-09-08', dueAt: null, sources: [messages.at(-1)!.id] }] };
+      eventKey: 'class-trip-2026-09-08', dueAt: null, sources: [messages.at(-1)!.id],
+      event: null, changed: [], change: null, basis: 'announcement' as const }] };
   } }, { chunkCharacters: 4000 });
   service.ingest([fixture('long', { text: 'א'.repeat(15000) })]);
   await service.analyzePending(now);
   assert.equal(call, 5, 'five model calls');
   assert.equal(store.stats().pendingDelivery, 2, 'one decision, one message each — not five alerts');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM alerts').get()!.n, 1);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM events').get()!.n, 1);
   store.close();
 });
 test('a notice reinstated after being cancelled still reaches both parents', async () => {
   // school open -> school closed -> school open again, same event, same deadline.
-  const { service, store } = setup({ analyze: async messages => {
+  let changed: string[] = [];
+  const { service, store } = setup({ analyze: async (messages, context) => {
     const m = messages.at(-1)!;
     return { overview: '', memories: [], findings: [{ title: m.text, detail: m.text,
       priority: 'urgent' as const, actionable: true, confidence: 0.95,
-      eventKey: 'school-open-2026-09-08', dueAt: null, sources: [m.id] }] };
+      eventKey: 'school-open-2026-09-08', dueAt: null, sources: [m.id],
+      event: knownOf(context)[0]?.id ?? null, changed, change: changed.length ? m.text : null, basis: 'announcement' as const }] };
   } });
   service.ingest([fixture('notice', { text: 'מחר יש לימודים' })]);
   await service.analyzePending(now);
   assert.equal(store.stats().pendingDelivery, 2, 'the original');
 
   const edit = (text: string) => store.db.prepare('UPDATE messages SET text=?,analyzed=0,revision=revision+1 WHERE external_id=? AND text<>?').run(text, 'notice', text);
+  markSent(store);
+  changed = ['cancelled'];
   edit('מחר אין לימודים');
   await service.analyzePending(now);
-  assert.equal(store.stats().pendingDelivery, 4, 'the cancellation');
+  assert.equal(store.stats().pendingDelivery, 2, 'the cancellation');
 
+  markSent(store);
+  changed = ['reinstated'];
   edit('מחר יש לימודים');
   await service.analyzePending(now);
   // The words match revision 1 exactly. Suppressing that would leave the family believing
   // school is shut when it is open.
-  assert.equal(store.stats().pendingDelivery, 6, 'the reinstatement must not be read as a repeat');
+  assert.equal(store.stats().pendingDelivery, 2, 'the reinstatement must not be read as a repeat');
+  assert.equal(outbox(store).length, 6);
   store.close();
 });
 test('a group unfollowed or muted while the model is running publishes nothing', async () => {
