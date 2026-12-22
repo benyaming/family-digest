@@ -995,7 +995,7 @@ test('two changes of one event in one reply are one message, told in the order t
   await service.analyzePending(now);
   const sent = store.db.prepare('SELECT text,urgent FROM outbox WHERE sent_at IS NULL').all() as { text: string; urgent: number }[];
   assert.equal(sent.length, 2, 'one message for each parent');
-  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nИзменилось: Выезд в 09:00\.\nЭкскурсии не будет\./);
+  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nЭкскурсии не будет\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.$/);
   assert.equal(sent[0]!.urgent, 1);
   store.close();
 });
@@ -1112,12 +1112,12 @@ test('a matter parents raise is told when it starts and when staff answers it, a
   }
   store.close();
 });
-test('once staff has answered, an urgent report that the answer no longer holds is told; other talk is not', async () => {
+test('once staff has answered, an urgent report is news again; other talk is not', async () => {
   const cases: [string, Partial<Finding>['priority'], Partial<Finding>, number][] = [
     ['urgent answer, urgent change', 'urgent', { priority: 'urgent', changed: ['place'], change: 'Северные ворота закрыты.' }, 1],
     ['plain answer, urgent change', 'important', { priority: 'urgent', changed: ['place'], change: 'Северные ворота закрыты.' }, 1],
     ['plain answer, new emergency', 'important', { priority: 'urgent', detail: 'Ребёнку плохо.' }, 1],
-    ['urgent answer, urgent repeat', 'urgent', { priority: 'urgent' }, 0],
+    ['urgent answer, new emergency', 'urgent', { priority: 'urgent', detail: 'Ребёнку плохо.' }, 1],
     ['urgent answer, plain addition', 'urgent', { changed: ['place'], change: 'Там очередь.' }, 0],
   ];
   for (const [name, answered, fields, expected] of cases) {
@@ -1126,6 +1126,34 @@ test('once staff has answered, an urgent report that the answer no longer holds 
     await read(service, 'start'); await read(service, 'answer', { timestamp: now - 40000 }); markSent(store);
     await read(service, 'then', { timestamp: now - 30000 });
     assert.equal(texts(store).length, expected, name);
+    store.close();
+  }
+});
+test('an emergency is told whatever else is read with it, and its answer closes it', async () => {
+  const report = (event: string | null, title: string, fields: Partial<Finding> = {}): Partial<Finding>[] => [{ event, title, detail: `${title}.`, basis: 'report', priority: 'urgent', eventKey: 'gate', dueAt: null, ...fields }];
+  const staff = (event: string | null, title: string, fields: Partial<Finding> = {}) => report(event, title, { basis: 'announcement', priority: 'important', ...fields });
+  // Each step is one batch. The expected headlines are what one parent receives after it.
+  const runs: [string, [string, (event: string | null) => Partial<Finding>[]][][], string[][]][] = [
+    ['beside a staff repeat', [[['r', e => report(e, 'Заперто', { priority: 'important' })]], [['s', e => staff(e, 'Откроют в 9')]],
+      [['ill', e => report(e, 'Ребёнку плохо')], ['again', e => staff(e, 'Откроют в 9')]]], [['Заперто'], ['Откроют в 9'], ['Откроют в 9']]],
+    ['after a staff repeat', [[['r', e => report(e, 'Заперто', { priority: 'important' })]], [['s', e => staff(e, 'Откроют в 9')]],
+      [['again', e => staff(e, 'Откроют в 9')], ['ill', e => report(e, 'Ребёнку плохо')]]], [['Заперто'], ['Откроют в 9'], ['Ребёнку плохо']]],
+    ['contradicting an answer of the same batch', [[['r', e => report(e, 'Заперто')]],
+      [['s', e => staff(e, 'Откроют в 9')], ['no', e => report(e, 'Не откроют', { changed: ['cancelled'], change: 'Забирайте детей.' })]]], [['Заперто'], ['Не откроют']]],
+    ['answered again', [[['r', e => report(e, 'Заперто')]], [['s', e => staff(e, 'Откроют в 9')]], [['ill', e => report(e, 'Ребёнку плохо')]],
+      [['ok', e => staff(e, 'Всё в порядке')]], [['more', e => report(e, 'Ещё одному плохо')]]], [['Заперто'], ['Откроют в 9'], ['Ребёнку плохо'], ['Всё в порядке'], ['Ещё одному плохо']]],
+  ];
+  for (const [name, batches, expected] of runs) {
+    const { service, store } = script(Object.fromEntries(batches.flat().map(([id, reply]) => [id, (_: Finding, event: string | null) => reply(event)])));
+    let at = now - 60000;
+    for (const [i, batch] of batches.entries()) {
+      service.ingest(batch.map(([id]) => fixture(id, { timestamp: at += 1000 }))); await service.analyzePending(now);
+      const sent = texts(store);
+      assert.deepEqual(sent.map(t => /<b>А: (.*)<\/b>/.exec(t)![1]), expected[i], `${name}, step ${i}`);
+      // Whichever of the two was said last leads; the emergency is in the message either way.
+      if (i === 2 && name.includes('repeat')) assert.match(sent[0]!, /^🚨[\s\S]*Ребёнку плохо/, name);
+      markSent(store);
+    }
     store.close();
   }
 });
@@ -1140,8 +1168,20 @@ test('staff has the last word on what a parent said in the same batch', async ()
   };
   const [told, ...rest] = await batch({ changed: ['time'], change: 'Выезд в 09:00.' });
   assert.equal(rest.length, 0);
-  assert.match(told!, /<b>А: Выезд в 08:00<\/b>\nИзменилось: Выезд в 09:00\.\nСо слов родителей\.\nВыезд в 08:00, как и было\.$/);
+  assert.match(told!, /<b>А: Выезд в 08:00<\/b>\nВыезд в 08:00, как и было\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.\nСо слов родителей\.$/);
   assert.deepEqual(await batch({}), [], 'and when neither changes anything, nothing is sent');
+});
+test('an edited message counts from the edit, not from when it was first posted', async () => {
+  const { service, store } = script({ a: () => [{}] });
+  await read(service, 'a', { timestamp: now - 600000 });
+  assert.equal(store.openEvents(now)[0]!.saidAt, now - 600000);
+  store.close();
+  const edited = script({ a: () => [{}] });
+  edited.service.ingest([fixture('a', { timestamp: now - 600000 })]);
+  edited.store.db.prepare("UPDATE messages SET text='הטיול מבוטל', revision=2").run();
+  await edited.service.analyzePending(now);
+  assert.equal(edited.store.openEvents(now)[0]!.saidAt, now);
+  edited.store.close();
 });
 test('the model is told when the message behind an event was written, not when it was read', async () => {
   const seen: number[] = [];
