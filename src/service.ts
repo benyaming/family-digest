@@ -85,6 +85,12 @@ export class FamilyService {
     for (const e of this.store.openEvents(now)) occurrences.set(`e${e.occurrence}`, [...(occurrences.get(`e${e.occurrence}`) ?? []), e]);
     return occurrences;
   }
+  /** Whose parents a group speaks to. One with nobody assigned speaks to the whole family. */
+  private audience(group: Group) { return group.children.length ? group.children : this.family.map(kid => kid.name); }
+  /** The events that already told something for one of these children. */
+  private toldFor(events: FamilyEvent[], audience: string[]) {
+    return events.filter(e => !audience.length || !e.children.length || e.children.some(child => audience.includes(child)));
+  }
   ingest(messages: IncomingMessage[]) {
     let inserted = 0, ignored = 0;
     this.store.transaction(() => {
@@ -185,53 +191,59 @@ export class FamilyService {
       const stale = pending.filter(m => m.timestamp < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       const failures: unknown[] = [];
-      for (const group of this.groups) {
-        const targets = pending.filter(m => m.chat_id === group.id && !stale.includes(m));
-        for (const unit of this.planUnits(targets, this.config.chunkCharacters)) {
-          try {
-            // Include a small recent conversation window so replies/corrections have context.
-            const start = Math.min(...unit.map(m => m.timestamp));
-            const earlier = this.store.db.prepare('SELECT * FROM messages WHERE chat_id=? AND timestamp>=? AND timestamp<? ORDER BY timestamp DESC,id DESC LIMIT 15')
-              .all(group.id, start - 6 * 3600000, start) as unknown as Message[];
-            const context = earlier.filter(m => m.text.length < 2000);
-            // A message larger than one model call is split here, inside the unit. Every
-            // fragment is analysed and their findings are collected into one decision, so an
-            // action in the first part and an unrelated one in the last both survive, and
-            // neither is published until the whole message has been read.
-            const analyses: Analysis[] = [];
-            const knownEvents = [...this.knownEvents(now)].map(([id, events]) => ({ id, told: events.map(e => ({ children: e.children,
-              title: e.title, text: e.told, toldAt: new Date(e.toldAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) }));
-            for (const fragment of chunkMessages(unit, this.config.chunkCharacters)) {
-              analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents }, context));
-            }
-            this.store.transaction(() => {
-              // Selection and alert permission are read here, not captured before the model
-              // ran: a group unfollowed or muted while it was running must not be published.
-              const current = this.groups.find(g => g.id === group.id);
-              if (!current) throw new StaleUnit();
-              // The work was computed against these exact revisions. If any was edited or
-              // completed while the model was running, the whole unit is abandoned and the
-              // corrected text is left pending for a fresh analysis.
-              if (!this.store.completeUnit(unit.map(m => ({ id: m.id, revision: m.revision })),
-                context.map(m => ({ id: m.id, revision: m.revision })))) {
-                throw new StaleUnit();
-              }
-              for (const analysis of analyses) this.record(group, analysis, now);
-              if (!current.alerts || !this.recipients.length) return;
-
-              // One decision per unit, identified by what it was computed from rather than by
-              // what the model called it: the group and the exact revisions it read. Model
-              // wording varies between fragments and between attempts and cannot be identity.
-              const decision = hash(`${group.id}:${unit.map(m => `${m.id}:${m.revision}`).join(',')}`);
-              // Keyed by the decision, so re-running a unit that never committed cannot
-              // deliver the same notice twice.
-              for (const [ordinal, finding] of this.decide(unit, analyses, now).entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
-            });
-          } catch (error) {
-            // A unit that lost its race is not a failure worth reporting: its messages are
-            // still pending and the corrected text will be analysed on the next pass.
-            if (!(error instanceof StaleUnit)) failures.push(error);
+      // Read in the order it was said, across groups: after a backlog, a forward of the
+      // original in one group must not be read after its cancellation in another.
+      const work = this.groups.flatMap(group => this.planUnits(pending.filter(m => m.chat_id === group.id && !stale.includes(m)), this.config.chunkCharacters)
+        .map(unit => ({ group, unit }))).sort((a, b) => a.unit.at(-1)!.timestamp - b.unit.at(-1)!.timestamp);
+      for (const { group, unit } of work) {
+        try {
+          // Include a small recent conversation window so replies/corrections have context.
+          const start = Math.min(...unit.map(m => m.timestamp));
+          const earlier = this.store.db.prepare('SELECT * FROM messages WHERE chat_id=? AND timestamp>=? AND timestamp<? ORDER BY timestamp DESC,id DESC LIMIT 15')
+            .all(group.id, start - 6 * 3600000, start) as unknown as Message[];
+          const context = earlier.filter(m => m.text.length < 2000);
+          // A message larger than one model call is split here, inside the unit. Every
+          // fragment is analysed and their findings are collected into one decision, so an
+          // action in the first part and an unrelated one in the last both survive, and
+          // neither is published until the whole message has been read.
+          const analyses: Analysis[] = [];
+          // Compared with what was told for this group's children. What another child's
+          // parents know only helps to recognise the event.
+          const knownEvents = [...this.knownEvents(now)].map(([id, events]) => {
+            const own = this.toldFor(events, this.audience(group));
+            return { id, told: (own.length ? own : events).map(e => ({ children: e.children, title: e.title, text: e.told, basis: e.basis,
+              toldAt: new Date(e.toldAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
+          });
+          for (const fragment of chunkMessages(unit, this.config.chunkCharacters)) {
+            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents }, context));
           }
+          this.store.transaction(() => {
+            // Selection and alert permission are read here, not captured before the model
+            // ran: a group unfollowed or muted while it was running must not be published.
+            const current = this.groups.find(g => g.id === group.id);
+            if (!current) throw new StaleUnit();
+            // The work was computed against these exact revisions. If any was edited or
+            // completed while the model was running, the whole unit is abandoned and the
+            // corrected text is left pending for a fresh analysis.
+            if (!this.store.completeUnit(unit.map(m => ({ id: m.id, revision: m.revision })),
+              context.map(m => ({ id: m.id, revision: m.revision })))) {
+              throw new StaleUnit();
+            }
+            for (const analysis of analyses) this.record(group, analysis, now);
+            if (!current.alerts || !this.recipients.length) return;
+
+            // One decision per unit, identified by what it was computed from rather than by
+            // what the model called it: the group and the exact revisions it read. Model
+            // wording varies between fragments and between attempts and cannot be identity.
+            const decision = hash(`${group.id}:${unit.map(m => `${m.id}:${m.revision}`).join(',')}`);
+            // Keyed by the decision, so re-running a unit that never committed cannot
+            // deliver the same notice twice.
+            for (const [ordinal, finding] of this.decide(unit, analyses, this.audience(current), now).entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
+          });
+        } catch (error) {
+          // A unit that lost its race is not a failure worth reporting: its messages are
+          // still pending and the corrected text will be analysed on the next pass.
+          if (!(error instanceof StaleUnit)) failures.push(error);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');
@@ -241,11 +253,18 @@ export class FamilyService {
   private changeIn(finding: Finding) {
     return finding.change?.trim() || (finding.changed.length ? finding.detail : '');
   }
+  /** More of what parents say about a matter they raised, unless it has become an emergency. */
+  private talk(finding: Finding, event: FamilyEvent) {
+    return finding.basis === 'report' && event.basis !== 'announcement' && (event.urgent || finding.priority !== 'urgent');
+  }
+  /** Staff speaking for the first time to what parents raised. */
+  private answers(finding: Finding, event: FamilyEvent) { return finding.basis !== 'report' && event.basis === 'report'; }
+  private said(finding: Finding, text: string) { return text && finding.basis === 'report' ? `${text}\nСо слов родителей.` : text; }
   /**
    * What one unit has to tell, one finding for each message, in the order it was said. An
    * event named in the result is known; one the model invented or mismatched is cleared.
    */
-  private decide(unit: Message[], analyses: Analysis[], now: number): Finding[] {
+  private decide(unit: Message[], analyses: Analysis[], audience: string[], now: number): Finding[] {
     const known = this.knownEvents(now);
     const latest = (finding: Finding) => unit.findLastIndex(m => finding.sources.includes(m.id));
     const accepted: { finding: Finding; at: number; keys: Set<string> }[] = [];
@@ -266,12 +285,19 @@ export class FamilyService {
         if (Number.isFinite(due) && this.day(due) < this.day(now)) continue;
         const at = latest(finding);
         if (at < 0) continue; // Never alert on old context alone.
-        // Last week's practice is not this week's, whatever the model matched.
+        // Last week's practice is not this week's, whatever the model matched. A change is
+        // told either way, and needs its event to take back what is queued.
         const events = finding.event ? known.get(finding.event) : undefined;
-        const over = !!events && Number.isFinite(due) && events.every(e => e.dueAt && this.day(e.dueAt) < this.day(now) && this.day(e.dueAt) !== this.day(due));
+        const over = !!events && !this.changeIn(finding) && Number.isFinite(due) && events.every(e => e.dueAt && this.day(e.dueAt) < this.day(now) && this.day(e.dueAt) !== this.day(due));
         const event = events && !over ? finding.event : null;
-        // A trip called off leaves nothing to do, and still has to be told.
-        const changes = !!event && !!this.changeIn(finding);
+        const told = event ? this.toldFor(events!, audience) : [];
+        // Parents go on talking about what they raised. That is for the digest.
+        if (told.length && told.every(e => this.talk(finding, e)) && audience.every(child => told.some(e => !e.children.length || e.children.includes(child)))) {
+          this.store.mentionEvent(told[0]!.occurrence, now);
+          continue;
+        }
+        // A trip called off leaves nothing to do, and still has to be told. So does an answer.
+        const changes = told.length > 0 && (!!this.changeIn(finding) || told.some(e => this.answers(finding, e)));
         // Neither does what parents saw or heard for themselves: children frightened by a
         // carer ask nothing of anyone, and the model rates it important only when it matters.
         const matters = finding.actionable || finding.basis === 'report';
@@ -302,20 +328,28 @@ export class FamilyService {
   }
   /** Two findings told as one: a list of tasks, or a correction that leads and keeps what it corrects. */
   private together(first: Finding, next: Finding, corrects: boolean): Finding {
+    if (first.basis !== next.basis) {
+      // Only one of them is hearsay, and only its words may be marked as such.
+      const [one, two] = [first, next].map((f): Finding => ({ ...f, basis: 'announcement', detail: this.said(f, f.detail), change: this.said(f, this.changeIn(f)) || null }));
+      return this.together(one!, two!, corrects);
+    }
     const lead = corrects ? next : first;
     return { ...lead,
       detail: corrects ? `${next.detail}\nРаньше: ${first.title}. ${first.detail}` : `${first.detail}\n• ${next.title}. ${next.detail}`,
       change: [this.changeIn(first), this.changeIn(next)].filter(Boolean).join(' ') || null,
       dueAt: corrects ? next.dueAt ?? first.dueAt
         : [first.dueAt, next.dueAt].filter(at => at !== null).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
-      priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : lead.priority,
-      basis: [first, next].some(f => f.basis === 'report') ? 'report' : lead.basis };
+      priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : lead.priority };
   }
   /**
    * Tells the parents about a finding, unless they already know. Silence needs a positive
    * match: the model tied the finding to an event they were told about and named no change,
    * and they were told for each of this group's children. Anything short of that is sent,
    * because a repeat is an annoyance and a silenced cancellation is a child at a shut school.
+   * What parents raise themselves is told when it starts and when staff answers it.
+   *
+   * A queued message speaks for exactly one event, so that taking it back or changing it
+   * never touches what another child's parents were told.
    */
   private tell(group: Group, finding: Finding, key: string, now: number) {
     const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
@@ -324,44 +358,42 @@ export class FamilyService {
     const names = (children: string[]) => children.map(c => c.split('/')[0]!.trim()).join(', ');
     const send = (recipient: string, eventId: number, who: string, title: string, lines: string[], loud: boolean) =>
       this.store.enqueue(`${key}:${eventId}`, recipient, `${loud ? '🚨' : '🔔'} <b>${escapeHtml(`${who ? `${who}: ` : ''}${title}`)}</b>\n${escapeHtml(lines.join('\n'))}`, false, loud, now, 'HTML', eventId);
-    const hearsay = finding.basis === 'report' ? '\nСо слов родителей.' : '';
-    // A group with nobody assigned speaks to the whole family.
-    const audience = group.children.length ? group.children : this.family.map(kid => kid.name);
+    const audience = this.audience(group);
     const events = (finding.event && this.knownEvents(now).get(finding.event)) || [];
-    const covers = (event: FamilyEvent, child: string) => !event.children.length || event.children.includes(child);
-    const untold = audience.filter(child => !events.some(e => covers(e, child)));
-    const change = this.changeIn(finding);
-    const changed = change ? events.filter(e => !audience.length || audience.some(child => covers(e, child))) : [];
-    if (!changed.length) {
-      if (events.length) this.store.mentionEvent(events[0]!.occurrence, now);
-      if (events.length && !untold.length) return;
+    const untold = audience.filter(child => !events.some(e => !e.children.length || e.children.includes(child)));
+    const detail = this.said(finding, finding.detail);
+    if (events.length) this.store.mentionEvent(events[0]!.occurrence, now);
+    if (!events.length || untold.length) {
       // In its own words, even when another child's parents know: that class may have been
       // asked for less, or for more.
       const children = events.length ? untold : audience;
-      const detail = `${finding.detail}${hearsay}`;
-      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt }, now);
+      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt,
+        basis: finding.basis === 'report' ? 'report' : 'announcement', urgent }, now);
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
-      return;
     }
-    // A strike called off in the kindergarten says nothing about the school: the children this
-    // group speaks for go on with an event of their own, and the others keep theirs.
-    const history = (list: FamilyEvent[]) => list.map(e => `${list.length > 1 ? `${names(e.children)}: ` : ''}${e.title}. ${e.told}`).join('\n');
-    const id = this.store.addEvent({ occurrence: changed[0]!.occurrence, title: finding.title, children: audience,
-      told: `${history(changed)}\nИзменилось: ${change}${hearsay}`.slice(-3000), dueAt: dueAt ?? changed[0]!.dueAt }, now);
-    const others = new Map(changed.map(e => [e.id, audience.length ? e.children.filter(child => !audience.includes(child)) : []]));
-    for (const recipient of this.recipients) {
-      // What is still queued is out of date. It leaves with its replacement, which then has
-      // to stand on its own: this parent has not read the original.
-      const withdrawn = changed.flatMap(event => { const row = this.store.withdraw(event.id, recipient); return row ? [{ event, ...row }] : []; });
-      for (const { event, urgent: loud } of withdrawn) {
-        const rest = others.get(event.id)!;
-        if (rest.length) send(recipient, event.id, names(rest), event.title, [event.told], loud);
+    for (const event of this.toldFor(events, audience)) {
+      if (this.talk(finding, event)) continue;
+      // An answer, and an emergency in what was only talk, are told in full.
+      const whole = this.answers(finding, event) || (finding.basis === 'report' && event.basis !== 'announcement');
+      const news = whole ? detail : this.said(finding, this.changeIn(finding));
+      if (!news) continue;
+      const line = whole ? news : `Изменилось: ${news}`;
+      const history = `${event.title}. ${event.told}`;
+      // A strike called off in the kindergarten says nothing about the school: the children
+      // this group speaks for go on with an event of their own, and the others keep theirs.
+      const children = !audience.length ? event.children : event.children.length ? event.children.filter(child => audience.includes(child)) : audience;
+      const others = event.children.filter(child => !children.includes(child));
+      const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children,
+        dueAt: dueAt ?? event.dueAt, basis: this.answers(finding, event) ? 'answered' : event.basis, urgent: urgent || event.urgent }, now);
+      for (const recipient of this.recipients) {
+        // What is still queued is out of date. It leaves with its replacement, which then has
+        // to stand on its own: this parent has not read the original.
+        const withdrawn = this.store.withdraw(event.id, recipient);
+        if (withdrawn && others.length) send(recipient, event.id, names(others), event.title, [event.told], withdrawn.urgent);
+        send(recipient, id, names(children), finding.title, withdrawn ? [news, `Раньше: ${history}`] : [line], urgent || !!withdrawn?.urgent);
       }
-      send(recipient, id, names(audience), finding.title,
-        withdrawn.length ? [`${change}${hearsay}`, `Раньше: ${history(withdrawn.map(w => w.event))}`] : [`Изменилось: ${change}${hearsay}`],
-        urgent || withdrawn.some(w => w.urgent));
+      this.store.narrowEvent(event.id, others);
     }
-    for (const [eventId, rest] of others) this.store.narrowEvent(eventId, rest);
   }
   async ask(question: string) {
     const terms = await this.model.searchTerms(question);

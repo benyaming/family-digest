@@ -66,7 +66,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, occurrence INTEGER NOT NULL, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL,
-        due_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        basis TEXT NOT NULL, urgent INTEGER NOT NULL, due_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
       CREATE TABLE IF NOT EXISTS outbox (
@@ -195,15 +195,15 @@ export class Store {
    * family's groups produce in two weeks.
    */
   openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
-    return this.db.prepare(`SELECT id,occurrence,title,told,children,due_at dueAt,created_at toldAt FROM events
+    return this.db.prepare(`SELECT id,occurrence,title,told,children,basis,urgent,due_at dueAt,created_at toldAt FROM events
       WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY updated_at DESC,id DESC LIMIT ?`)
-      .all(now - 14 * 86400000, now - 86400000, limit).map(row => ({ ...row, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
+      .all(now - 14 * 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
   }
   private static queuedEvents = 'SELECT event_id FROM outbox WHERE sent_at IS NULL AND event_id IS NOT NULL';
   /** Without an occurrence the event is the first of its own. */
-  addEvent(event: Pick<FamilyEvent, 'title' | 'told' | 'children' | 'dueAt'> & { occurrence?: number }, now = Date.now()): number {
-    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
-      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), event.dueAt, now, now).lastInsertRowid);
+  addEvent(event: Omit<FamilyEvent, 'id' | 'occurrence' | 'toldAt'> & { occurrence?: number }, now = Date.now()): number {
+    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,basis,urgent,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), event.basis, +event.urgent, event.dueAt, now, now).lastInsertRowid);
     if (!event.occurrence) this.db.prepare('UPDATE events SET occurrence=id WHERE id=?').run(id);
     return id;
   }

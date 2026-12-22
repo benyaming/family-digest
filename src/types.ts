@@ -45,9 +45,13 @@ export const digestSchema = z.object({
 export type Digest = z.infer<typeof digestSchema>;
 /**
  * What the parents were told about one occurrence for these children, in full. Children who
- * were told different things about the same occurrence have an event each.
+ * were told different things about the same occurrence have an event each. A "report" is a
+ * matter parents raised themselves, "answered" once staff has spoken to it.
  */
-export interface FamilyEvent { id: number; occurrence: number; title: string; told: string; children: string[]; dueAt: number | null; toldAt: number }
+export interface FamilyEvent {
+  id: number; occurrence: number; title: string; told: string; children: string[]; dueAt: number | null; toldAt: number;
+  basis: 'announcement' | 'report' | 'answered'; urgent: boolean;
+}
 export const factsSchema = z.object({ facts: z.array(z.object({ key: z.string().min(1).max(120), value: z.string().min(1).max(600) })).max(12) });
 export type Facts = z.infer<typeof factsSchema>;
 export const answerSchema = z.object({ answer: z.string().max(12000), sources: z.array(z.string()).max(30) });

@@ -1073,7 +1073,7 @@ test('each child’s history is what that child’s own group said', async () =>
   const [untouched, changed] = texts(store);
   assert.match(untouched!, /<b>А: Белая рубашка и 40 шекелей/);
   assert.match(changed!, /<b>Б: Белая рубашка и шапка<\/b>\nНужна ещё шапка\.\nРаньше: Белая рубашка\. Прийти в белом\.$/);
-  assert.deepEqual(seen[2]!.map(t => [t.children, t.text]).sort(), [[['А'], 'Сдать 40 шекелей.'], [['Б'], 'Прийти в белом.']]);
+  assert.deepEqual(seen[2]!.map(t => [t.children, t.text]), [[['Б'], 'Прийти в белом.']]);
   store.close();
 });
 test('the same cancellation reaching the other child’s group later still takes back that child’s queued notice', async () => {
@@ -1085,6 +1085,106 @@ test('the same cancellation reaching the other child’s group later still takes
   assert.equal(texts(store).length, 2);
   for (const text of texts(store)) assert.match(text, /Экскурсия отменена/);
   assert.equal(new Set(store.openEvents(now).map(e => e.occurrence)).size, 1, 'one occurrence, whoever it was told for');
+  store.close();
+});
+test('a matter parents raise is told when it starts and when staff answers it, and what they add in between is not', async () => {
+  const report = (event: string | null, fields: Partial<Finding> = {}): Partial<Finding>[] =>
+    [{ event, title: 'Дети жалуются на крики', detail: 'Сотрудница кричит на детей.', eventKey: 'shouting', basis: 'report', actionable: false, dueAt: null, ...fields }];
+  const steps: [string, (event: string | null) => Partial<Finding>[], RegExp | null][] = [
+    ['it starts', event => report(event), /^🔔 <b>А: Дети жалуются на крики<\/b>\nСотрудница кричит на детей\.\nСо слов родителей\.$/],
+    ['another parent says the same', event => report(event), null],
+    ['another parent adds something', event => report(event, { changed: ['requirement'], change: 'Дети боятся идти.', actionable: true }), null],
+    ['it becomes an emergency', event => report(event, { title: 'Ребёнок пострадал', detail: 'Вызвали скорую.', priority: 'urgent' }), /^🚨 <b>А: Ребёнок пострадал<\/b>\nВызвали скорую\.\nСо слов родителей\.$/],
+    ['more about the emergency', event => report(event, { priority: 'urgent', changed: ['time'], change: 'Скорая приехала.' }), null],
+    ['staff promises to look into it', event => report(event, { basis: 'announcement', priority: 'routine' }), null],
+    ['staff answers, changing nothing the model can name', event => report(event, { basis: 'announcement', title: 'Сотрудница больше не работает', detail: 'Её заменили.' }), /^🔔 <b>А: Сотрудница больше не работает<\/b>\nЕё заменили\.$/],
+    ['parents go on talking', event => report(event, { changed: ['requirement'], change: 'Все рады.' }), null],
+    ['staff repeats the answer', event => report(event, { basis: 'announcement' }), null],
+    ['staff changes the answer', event => report(event, { basis: 'announcement', title: 'Замены не будет', changed: ['reinstated'], change: 'Сотрудница возвращается.' }), /Изменилось: Сотрудница возвращается\.$/],
+  ];
+  const { service, store } = script(Object.fromEntries(steps.map(([, reply], i) => [`m${i}`, (_: Finding, event: string | null) => reply(event)])));
+  for (const [i, [name, , expected]] of steps.entries()) {
+    await read(service, `m${i}`, { timestamp: now - 60000 + i * 1000 });
+    const sent = texts(store);
+    assert.equal(sent.length, expected ? 1 : 0, name);
+    if (expected) assert.match(sent[0]!, expected, name);
+    markSent(store);
+  }
+  store.close();
+});
+test('an unsure finding about what only another child’s parents were told is not sent', async () => {
+  const { service, store } = script({ a: () => [{}], b: (_, event) => [{ event, ...cancellation, confidence: 0.4 }] });
+  await read(service, 'a'); markSent(store);
+  await read(service, 'b', { chatId: second });
+  assert.equal(texts(store).length, 0);
+  store.close();
+});
+test('an announced event keeps its changes, even when a parent is the one to bring them', async () => {
+  const { service, store } = script({ a: () => [{}], b: (_, event) => [{ event, ...cancellation, basis: 'report' }] });
+  await read(service, 'a'); markSent(store);
+  await read(service, 'b', { timestamp: now - 30000 });
+  assert.match(texts(store)[0]!, /Изменилось: Поездка отменена\.\nСо слов родителей\./);
+  store.close();
+});
+const wholeFamily = { ...twoChildren, groups: [...twoChildren.groups, { id: 'all@g.us', name: 'Вся школа' }] };
+test('a change for the whole family is told beside what each child was told, never mixed with it', async () => {
+  const { service, store } = script({
+    a: () => [{ title: 'Поездка в 08:00', detail: 'Взять обед.' }], b: (_, event) => [{ event, title: 'Поездка в 08:00', detail: 'Сдать 40 шекелей.' }],
+    moved: (_, event) => [{ event, title: 'Поездка в 09:00', changed: ['time'], change: 'Выезд в 09:00.' }],
+    off: (_, event) => [{ event, ...cancellation, priority: 'urgent' }] }, wholeFamily);
+  await read(service, 'a'); markSent(store, '111');
+  await read(service, 'b', { chatId: second });
+  await read(service, 'moved', { chatId: 'all@g.us', timestamp: now - 40000 });
+  await read(service, 'off', { chatId: second, timestamp: now - 30000 });
+  for (const chat of ['111', '222']) {
+    const about = (child: string) => texts(store, chat).filter(t => t.includes(`${child}: `));
+    assert.equal(about('А').length, 1); assert.equal(about('Б').length, 1);
+    assert.doesNotMatch(about('А')[0]!, /40 шекелей|отменена/); assert.match(about('А')[0]!, /09:00/);
+    assert.match(about('Б')[0]!, /^🚨 <b>Б: Экскурсия отменена/); assert.doesNotMatch(about('Б')[0]!, /обед/);
+  }
+  assert.match(texts(store, '222').join('\n'), /Взять обед/, 'who has not read the original gets it with the change');
+  store.close();
+});
+test('a change for the whole family tells a child who never heard of it in full, in its own message', async () => {
+  const { service, store } = script({ a: () => [{ detail: 'Сдать 40 шекелей.' }],
+    moved: (_, event) => [{ event, title: 'Поездка в 09:00', detail: 'Выезд в 09:00, взять воду.', changed: ['time'], change: 'Выезд в 09:00.' }] }, wholeFamily);
+  await read(service, 'a'); markSent(store);
+  await read(service, 'moved', { chatId: 'all@g.us', timestamp: now - 30000 });
+  assert.deepEqual(texts(store).map(t => t.split('\n').slice(0, 2)).sort(), [
+    ['🔔 <b>А: Поездка в 09:00</b>', 'Изменилось: Выезд в 09:00.'], ['🔔 <b>Также Б: Поездка в 09:00</b>', 'Выезд в 09:00, взять воду.']]);
+  assert.doesNotMatch(store.openEvents(now).find(e => e.children.includes('Б'))!.told, /40/);
+  store.close();
+});
+test('a group is compared with what its own children were told; an unassigned one, with every child', async () => {
+  const seen = new Map<string, string[][]>();
+  const { service, store } = script({ a: () => [{}], b: (_, event) => [{ event }], offA: (_, event) => [{ event, ...cancellation }],
+    askB: () => [], askAll: () => [], askNew: () => [] }, { ...wholeFamily, groups: [...wholeFamily.groups, { id: 'new@g.us', name: 'Кружок', children: ['В'] }] });
+  const analyze = service.model.analyze.bind(service.model);
+  service.model.analyze = (messages, context, earlier) => { seen.set(messages[0]!.external_id, knownOf(context).flatMap(e => e.told.map(t => t.children))); return analyze(messages, context, earlier); };
+  await read(service, 'a'); await read(service, 'b', { chatId: second }); await read(service, 'offA', { timestamp: now - 40000 });
+  await read(service, 'askB', { chatId: second, timestamp: now - 30000 });
+  await read(service, 'askAll', { chatId: 'all@g.us', timestamp: now - 30000 });
+  await read(service, 'askNew', { chatId: 'new@g.us', timestamp: now - 30000 });
+  assert.deepEqual(seen.get('askB'), [['Б']]);
+  assert.deepEqual(seen.get('askAll')!.sort(), [['А'], ['Б']]);
+  assert.equal(seen.get('askNew')!.length, 2, 'nothing of its own yet: the others help to recognise the event');
+  store.close();
+});
+test('a cancellation on the day finds its event although the deadline told with it has passed', async () => {
+  const { service, store } = script({ a: () => [{ detail: 'Подтвердить до 23:30.', dueAt: '2026-09-07T23:30:00+03:00' }],
+    off: (_, event) => [{ event, ...cancellation, dueAt: '2026-09-08T07:00:00+03:00' }] });
+  await read(service, 'a');
+  await read(service, 'off', {}, Date.parse('2026-09-08T06:05:00+03:00'));
+  assert.equal(texts(store).length, 1, 'the queued original is taken back');
+  assert.match(texts(store)[0]!, /Экскурсия отменена/);
+  store.close();
+});
+test('a backlog is read in the order it was said, across groups', async () => {
+  const order: string[] = [];
+  const { service, store } = setup({ analyze: async messages => { order.push(...messages.map(m => m.external_id)); return { overview: '', memories: [], findings: [] }; } }, twoChildren);
+  service.ingest([fixture('later', { timestamp: now - 10000 }), fixture('sooner', { chatId: second, timestamp: now - 50000 })]);
+  await service.analyzePending(now);
+  assert.deepEqual(order, ['sooner', 'later']);
   store.close();
 });
 test('two posts matched to an event already over are both told', async () => {
@@ -1162,7 +1262,7 @@ test('an unreadable change is still a change, and an absent one is not', () => {
 });
 test('retention keeps an event while its notice is queued or its day is ahead', () => {
   const store = new Store(':memory:'), old = now - 40 * 86400000;
-  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], dueAt }, old);
+  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false }, old);
   const queued = add('queued', null); add('ahead', now + 86400000); add('over', now - 5 * 86400000); add('undated', null);
   store.enqueue('k', '111', 'text', false, false, old, 'HTML', queued);
   store.prune(30, now);
