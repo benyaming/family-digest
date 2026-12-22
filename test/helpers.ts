@@ -13,8 +13,8 @@ export function analysis(messages: Message[]): Analysis {
 }
 /** What the real model is told to do with a repeat: name the known event and report no change. */
 export function recognise(result: Analysis, context: unknown): Analysis {
-  const known = (context as { knownEvents?: { id: string; title: string }[] }).knownEvents ?? [];
-  for (const finding of result.findings) finding.event = known.find(e => e.title === finding.title)?.id ?? null;
+  const known = (context as { knownEvents?: { id: string; told: { title: string }[] }[] }).knownEvents ?? [];
+  for (const finding of result.findings) finding.event = known.find(e => e.told.some(t => t.title === finding.title))?.id ?? null;
   return result;
 }
 export const digest: Model['digest'] = async notes => ({

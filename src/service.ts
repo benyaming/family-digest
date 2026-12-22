@@ -1,7 +1,7 @@
 import { hash, Store } from './db.js';
 import type { Config, Group } from './config.js';
 import { escapeHtml } from './menu.js';
-import { ReplyError, type Analysis, type DigestGroup, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
+import { ReplyError, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
 /** A unit whose messages changed under it while the model was running. */
@@ -81,8 +81,9 @@ export class FamilyService {
   }
   /** Read for every unit, so a notice alerted from one group is known when the next group is read. */
   private knownEvents(now: number) {
-    return this.store.openEvents(now).map(e => ({ id: `e${e.id}`, title: e.title, told: e.told, children: e.children,
-      toldAt: new Date(e.createdAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() }));
+    const occurrences = new Map<string, FamilyEvent[]>();
+    for (const e of this.store.openEvents(now)) occurrences.set(`e${e.occurrence}`, [...(occurrences.get(`e${e.occurrence}`) ?? []), e]);
+    return occurrences;
   }
   ingest(messages: IncomingMessage[]) {
     let inserted = 0, ignored = 0;
@@ -198,8 +199,10 @@ export class FamilyService {
             // action in the first part and an unrelated one in the last both survive, and
             // neither is published until the whole message has been read.
             const analyses: Analysis[] = [];
+            const knownEvents = [...this.knownEvents(now)].map(([id, events]) => ({ id, told: events.map(e => ({ children: e.children,
+              title: e.title, text: e.told, toldAt: new Date(e.toldAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) }));
             for (const fragment of chunkMessages(unit, this.config.chunkCharacters)) {
-              analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.knownEvents(now) }, context));
+              analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents }, context));
             }
             this.store.transaction(() => {
               // Selection and alert permission are read here, not captured before the model
@@ -220,51 +223,9 @@ export class FamilyService {
               // what the model called it: the group and the exact revisions it read. Model
               // wording varies between fragments and between attempts and cannot be identity.
               const decision = hash(`${group.id}:${unit.map(m => `${m.id}:${m.revision}`).join(',')}`);
-              const accepted: Finding[] = [];
-              const known = new Set(this.knownEvents(now).map(e => e.id));
-              const merged = new Set<string>();
-              const latest = (finding: Finding) => unit.findLastIndex(m => finding.sources.includes(m.id));
-              const identity = (finding: Finding) => finding.eventKey.trim().toLocaleLowerCase();
-              for (const analysis of analyses) for (const finding of analysis.findings) {
-                // An open question is not news. Whatever settles it will be.
-                if (finding.basis === 'question') continue;
-                if (finding.priority === 'routine' || !finding.actionable || finding.confidence < this.config.alertMinConfidence) continue;
-                if (!unit.some(m => finding.sources.includes(m.id))) continue; // Never alert on old context alone.
-                // Compared by day, not by instant: a model given a date with no clock time
-                // answers midnight, and every same-day notice would read as already expired.
-                // An unparseable deadline suppresses nothing — the schema's offset pattern
-                // accepts values Date.parse cannot read, and a malformed one is not evidence
-                // that the notice has passed.
-                const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
-                if (Number.isFinite(due) && this.day(due) < this.day(now)) continue;
-                // Fragments of one long notice often report the same action in different
-                // words. Merging inside this decision keeps that one action; two genuinely
-                // different actions carry different event keys and both survive. This is a
-                // merge within one post, never a veto on a later one.
-                const event = finding.event && known.has(finding.event) ? finding.event : null;
-                if (event) { accepted.push({ ...finding, event }); continue; }
-                const action = `${latest(finding)}:${identity(finding) || finding.sources.slice().sort().join(',')}`;
-                if (merged.has(action)) continue;
-                merged.add(action);
-                accepted.push({ ...finding, event: null });
-              }
-              // The model lists what is urgent first; what happened last has to be told last.
-              accepted.sort((a, b) => latest(a) - latest(b));
-              const decided: Finding[] = [];
-              for (const finding of accepted) {
-                // One message for one event, known or new, and one for everything new in one post.
-                const same = decided.findIndex(f => f.event === finding.event && (!!f.event || latest(f) === latest(finding)
-                  || (!!identity(f) && identity(f) === identity(finding))));
-                const first = decided[same];
-                if (!first) decided.push(finding);
-                else if (finding.event) decided[same] = this.followed(first, finding);
-                else if (latest(first) === latest(finding)) decided[same] = this.together(first, finding);
-                // Announced and corrected before anyone was told: the correction leads.
-                else decided[same] = { ...finding, detail: `${finding.detail}\nРаньше: ${first.title}. ${first.detail}` };
-              }
               // Keyed by the decision, so re-running a unit that never committed cannot
               // deliver the same notice twice.
-              for (const [ordinal, finding] of decided.entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
+              for (const [ordinal, finding] of this.decide(unit, analyses, now).entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
             });
           } catch (error) {
             // A unit that lost its race is not a failure worth reporting: its messages are
@@ -280,24 +241,80 @@ export class FamilyService {
   private changeIn(finding: Finding) {
     return finding.change?.trim() || (finding.changed.length ? finding.detail : '');
   }
-  /** Two findings about one known event, read as one: the later facts under the later headline. */
-  private followed(first: Finding, next: Finding): Finding {
-    const changes = [this.changeIn(first), this.changeIn(next)].filter(Boolean);
-    const told = this.changeIn(next) ? next : first;
-    return { ...told, change: changes.join(' ') || null, dueAt: next.dueAt ?? first.dueAt,
-      priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : told.priority,
-      basis: [first, next].some(f => f.basis === 'report') ? 'report' : told.basis };
+  /**
+   * What one unit has to tell, one finding for each message, in the order it was said. An
+   * event named in the result is known; one the model invented or mismatched is cleared.
+   */
+  private decide(unit: Message[], analyses: Analysis[], now: number): Finding[] {
+    const known = this.knownEvents(now);
+    const latest = (finding: Finding) => unit.findLastIndex(m => finding.sources.includes(m.id));
+    const accepted: { finding: Finding; at: number; keys: Set<string> }[] = [];
+    // Fragments of one long notice often report the same action in different words. Only
+    // another fragment's report is dropped: two findings of one reply are two things.
+    const reported = new Set<string>();
+    for (const analysis of analyses) {
+      const fresh: string[] = [];
+      for (const finding of analysis.findings) {
+        // An open question is not news. Whatever settles it will be.
+        if (finding.basis === 'question' || finding.priority === 'routine') continue;
+        // Compared by day, not by instant: a model given a date with no clock time
+        // answers midnight, and every same-day notice would read as already expired.
+        // An unparseable deadline suppresses nothing — the schema's offset pattern
+        // accepts values Date.parse cannot read, and a malformed one is not evidence
+        // that the notice has passed.
+        const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
+        if (Number.isFinite(due) && this.day(due) < this.day(now)) continue;
+        const at = latest(finding);
+        if (at < 0) continue; // Never alert on old context alone.
+        // Last week's practice is not this week's, whatever the model matched.
+        const events = finding.event ? known.get(finding.event) : undefined;
+        const over = !!events && Number.isFinite(due) && events.every(e => e.dueAt && this.day(e.dueAt) < this.day(now) && this.day(e.dueAt) !== this.day(due));
+        const event = events && !over ? finding.event : null;
+        // A trip called off leaves nothing to do, and still has to be told.
+        const changes = !!event && !!this.changeIn(finding);
+        // Neither does what parents saw or heard for themselves: children frightened by a
+        // carer ask nothing of anyone, and the model rates it important only when it matters.
+        const matters = finding.actionable || finding.basis === 'report';
+        if (!changes && (!matters || finding.confidence < this.config.alertMinConfidence)) continue;
+        const key = finding.eventKey.trim().toLocaleLowerCase();
+        if (!changes) {
+          const action = `${at}:${key || finding.sources.slice().sort().join(',')}`;
+          if (reported.has(action)) continue;
+          fresh.push(action);
+        }
+        accepted.push({ finding: { ...finding, event }, at, keys: new Set(key ? [key] : []) });
+      }
+      for (const action of fresh) reported.add(action);
+    }
+    // The model lists what is urgent first; what happened last has to be told last.
+    accepted.sort((a, b) => a.at - b.at);
+    const decided: typeof accepted = [];
+    for (const next of accepted) {
+      // One message for one event, known or new, and one for everything new in one post.
+      const { event } = next.finding;
+      const first = decided.find(d => d.finding.event === event && (!!event || d.at === next.at || [...next.keys].some(key => d.keys.has(key))));
+      if (!first) { decided.push(next); continue; }
+      first.finding = this.together(first.finding, next.finding, event ? !!this.changeIn(next.finding) : first.at !== next.at);
+      first.at = next.at;
+      for (const key of next.keys) first.keys.add(key);
+    }
+    return decided.map(d => d.finding);
   }
-  /** Two new things from one post: a teacher's list of tasks is one message, not one per task. */
-  private together(first: Finding, next: Finding): Finding {
-    return { ...first, detail: `${first.detail}\n• ${next.title}. ${next.detail}`,
-      dueAt: [first.dueAt, next.dueAt].filter(at => at !== null).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
-      priority: next.priority === 'urgent' ? 'urgent' : first.priority };
+  /** Two findings told as one: a list of tasks, or a correction that leads and keeps what it corrects. */
+  private together(first: Finding, next: Finding, corrects: boolean): Finding {
+    const lead = corrects ? next : first;
+    return { ...lead,
+      detail: corrects ? `${next.detail}\nРаньше: ${first.title}. ${first.detail}` : `${first.detail}\n• ${next.title}. ${next.detail}`,
+      change: [this.changeIn(first), this.changeIn(next)].filter(Boolean).join(' ') || null,
+      dueAt: corrects ? next.dueAt ?? first.dueAt
+        : [first.dueAt, next.dueAt].filter(at => at !== null).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
+      priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : lead.priority,
+      basis: [first, next].some(f => f.basis === 'report') ? 'report' : lead.basis };
   }
   /**
    * Tells the parents about a finding, unless they already know. Silence needs a positive
    * match: the model tied the finding to an event they were told about and named no change,
-   * and that event already covers this group's children. Anything short of that is sent,
+   * and they were told for each of this group's children. Anything short of that is sent,
    * because a repeat is an annoyance and a silenced cancellation is a child at a shut school.
    */
   private tell(group: Group, finding: Finding, key: string, now: number) {
@@ -308,51 +325,43 @@ export class FamilyService {
     const send = (recipient: string, eventId: number, who: string, title: string, lines: string[], loud: boolean) =>
       this.store.enqueue(`${key}:${eventId}`, recipient, `${loud ? '🚨' : '🔔'} <b>${escapeHtml(`${who ? `${who}: ` : ''}${title}`)}</b>\n${escapeHtml(lines.join('\n'))}`, false, loud, now, 'HTML', eventId);
     const hearsay = finding.basis === 'report' ? '\nСо слов родителей.' : '';
-    const detail = `${finding.detail}${hearsay}`;
-    const known = this.store.openEvents(now).find(e => `e${e.id}` === finding.event
-      // Last week's practice is not this week's, whatever the model matched.
-      && !(e.dueAt && dueAt && this.day(e.dueAt) < this.day(now) && this.day(e.dueAt) !== this.day(dueAt)));
     // A group with nobody assigned speaks to the whole family.
     const audience = group.children.length ? group.children : this.family.map(kid => kid.name);
-    if (!known) {
-      const id = this.store.addEvent({ title: finding.title, told: `${finding.title}. ${detail}`, children: audience, dueAt }, now);
-      for (const recipient of this.recipients) send(recipient, id, names(audience), finding.title, [detail], urgent);
-      return;
-    }
-    const added = audience.filter(c => !known.children.includes(c));
+    const events = (finding.event && this.knownEvents(now).get(finding.event)) || [];
+    const covers = (event: FamilyEvent, child: string) => !event.children.length || event.children.includes(child);
+    const untold = audience.filter(child => !events.some(e => covers(e, child)));
     const change = this.changeIn(finding);
-    const before = known.told;
-    const others = known.children.filter(c => !audience.includes(c));
-    if (change && others.length) {
-      // A strike called off in the kindergarten says nothing about the school: from here on
-      // these are two events, and what is still queued goes on for the children it still fits.
-      const id = this.store.addEvent({ title: finding.title, told: `${before}\nИзменилось: ${change}${hearsay}`.slice(-3000), children: audience, dueAt: dueAt ?? known.dueAt }, now);
-      this.store.updateEvent({ ...known, children: others }, now);
-      for (const recipient of this.recipients) {
-        const withdrawn = this.store.withdraw(known.id, recipient);
-        if (withdrawn) send(recipient, known.id, names(others), known.title, [before], withdrawn.urgent);
-        send(recipient, id, names(audience), finding.title, withdrawn ? [`${change}${hearsay}`, `Раньше: ${before}`] : [`Изменилось: ${change}${hearsay}`], urgent);
-      }
+    const changed = change ? events.filter(e => !audience.length || audience.some(child => covers(e, child))) : [];
+    if (!changed.length) {
+      if (events.length) this.store.mentionEvent(events[0]!.occurrence, now);
+      if (events.length && !untold.length) return;
+      // In its own words, even when another child's parents know: that class may have been
+      // asked for less, or for more.
+      const children = events.length ? untold : audience;
+      const detail = `${finding.detail}${hearsay}`;
+      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt }, now);
+      for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
       return;
     }
-    known.children.push(...added);
-    if (change) {
-      known.told = `${before}\nИзменилось: ${change}${hearsay}`.slice(-3000);
-      // The headline follows the facts: "trip tomorrow" must not sit over its own cancellation.
-      known.title = finding.title;
-      known.dueAt = dueAt ?? known.dueAt;
-    }
-    this.store.updateEvent(known, now);
-    if (!change && !added.length) return;
+    // A strike called off in the kindergarten says nothing about the school: the children this
+    // group speaks for go on with an event of their own, and the others keep theirs.
+    const history = (list: FamilyEvent[]) => list.map(e => `${list.length > 1 ? `${names(e.children)}: ` : ''}${e.title}. ${e.told}`).join('\n');
+    const id = this.store.addEvent({ occurrence: changed[0]!.occurrence, title: finding.title, children: audience,
+      told: `${history(changed)}\nИзменилось: ${change}${hearsay}`.slice(-3000), dueAt: dueAt ?? changed[0]!.dueAt }, now);
+    const others = new Map(changed.map(e => [e.id, audience.length ? e.children.filter(child => !audience.includes(child)) : []]));
     for (const recipient of this.recipients) {
-      // In its own words: the other class may have been asked for less, or for more.
-      if (!change) { send(recipient, known.id, `Также ${names(added)}`, finding.title, [detail], urgent); continue; }
       // What is still queued is out of date. It leaves with its replacement, which then has
       // to stand on its own: this parent has not read the original.
-      const withdrawn = this.store.withdraw(known.id, recipient);
-      send(recipient, known.id, names(known.children), known.title,
-        withdrawn ? [`${change}${hearsay}`, `Раньше: ${before}`] : [`Изменилось: ${change}${hearsay}`], urgent || !!withdrawn?.urgent);
+      const withdrawn = changed.flatMap(event => { const row = this.store.withdraw(event.id, recipient); return row ? [{ event, ...row }] : []; });
+      for (const { event, urgent: loud } of withdrawn) {
+        const rest = others.get(event.id)!;
+        if (rest.length) send(recipient, event.id, names(rest), event.title, [event.told], loud);
+      }
+      send(recipient, id, names(audience), finding.title,
+        withdrawn.length ? [`${change}${hearsay}`, `Раньше: ${history(withdrawn.map(w => w.event))}`] : [`Изменилось: ${change}${hearsay}`],
+        urgent || withdrawn.some(w => w.urgent));
     }
+    for (const [eventId, rest] of others) this.store.narrowEvent(eventId, rest);
   }
   async ask(question: string) {
     const terms = await this.model.searchTerms(question);

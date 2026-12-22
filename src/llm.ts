@@ -16,10 +16,10 @@ export function validateSources(ids: string[], messages: Message[]) {
   if (unknown.length) throw new Error(`Model returned an unknown source ID: ${unknown.slice(0, 3).join(', ').slice(0, 90)}`);
 }
 
-// The largest reply the schemas accept is an analysis: 40 findings of at most ~2.9k characters
-// (title, detail, event key, 30 twenty-character source ids) and 15 memories of ~2k, about 150k
-// characters. Even with every character escaped as \uXXXX in the provider's envelope that is
-// under 1 MB. 2 MiB leaves room for provider metadata and keeps a misbehaving provider from
+// The largest reply the schemas accept is an analysis: 40 findings of at most ~5.2k characters
+// (title, detail, change, ten kinds of change, event key, 30 twenty-character source ids) and 15
+// memories of ~2k, about 240k characters. Even with every character escaped as \uXXXX in the
+// provider's envelope that is under 1.5 MB. 2 MiB leaves room for provider metadata and keeps a misbehaving provider from
 // handing validation an unbounded body.
 export const MAX_MODEL_RESPONSE_BYTES = 2 * 1024 * 1024;
 // A body left unread holds its connection until garbage collection, so every refusal drains it.
@@ -104,14 +104,14 @@ context.group.context is the parents' own note about this group, and it outranks
 Several parents separately reporting that staff or conditions hurt or frighten the children is important and actionable: report it once, as what was reported.
 A finding states a fact the parents need. Everything one post asks for belongs in one finding, a short sentence per task, and so do requirements for one occasion. A request or list naming only other people's children is routine.
 basis: "announcement" when staff or an organiser states it, also when a parent forwards their words; "report" when a parent states what they saw or heard themselves; "question" when someone asks, guesses, disagrees or is still waiting for an answer. Never turn an open question into an action such as clarifying or checking it.
-title: what to do or what happened, with the day when there is one; never that something is unclear. detail: a few short sentences with only what to do, when, where and what to bring. Do not repeat the title. Never write that an amount, date, place or anything else is not specified; leave it out.
-context.knownEvents, when present, lists what the parents have ALREADY been told, collected from all their groups. For every finding decide:
+title: what to do or what happened, naming the activity and the day when there is one, so that it can be read alone; never that something is unclear. detail: a few short sentences with only what to do, when, where and what to bring. Do not repeat the title. Never write that an amount, date, place or anything else is not specified; leave it out.
+context.knownEvents, when present, lists what the parents have ALREADY been told, collected from all their groups. told has one entry for each set of children that was told something of their own. For every finding decide:
 - event: the id of the known event it is about, else null. It is the same event when it is the same occurrence, meaning the same activity, payment, task or incident for the same date, even when it comes from another group or person or is worded differently. The same weekly activity on another date is another event. Obligations asked for in different posts, such as a consent form and a payment, are separate events.
-- changed: for a known event only, what would make a parent who acts on "told" do the wrong thing, or what new thing they must do or bring: any of "time", "place", "date", "cancelled", "reinstated", "requirement", "deadline". Use [] when the message repeats, confirms, reminds of, asks about or discusses what they were told, or only fills in an address, a room, a link, a reason or a way of doing the same thing. When to collect a child is a change if it was not told.
-- change: when changed is not empty, one short sentence with the new fact and what it replaces; otherwise null.
+- changed: for a known event only, compared with the told entry for this group's children (context.group.children), or with any entry when none names them: what would make a parent who acts on it do the wrong thing, or what new thing they must do or bring: any of "time", "place", "date", "cancelled", "reinstated", "requirement", "deadline". Use [] when the message repeats, confirms, reminds of, asks about or discusses what they were told, or only fills in an address, a room, a link, a reason or a way of doing the same thing. When to collect a child is a change if it was not told.
+- change: when changed is not empty, one short sentence with the new fact and what it replaces; otherwise null. A cancellation or any other change is actionable.
 Never pretend to read or hear an attachment without text. Only the overview may say its content is unavailable; it is not a finding.
 Extract durable class/teacher/activity facts as memory candidates, never infer a child's identity from a casual mention.
-Schema (all fields required): {"overview":"brief topic overview", "findings":[{"title":"short title","detail":"what parents need to know/do, include dates","priority":"routine|important|urgent","actionable":true,"confidence":0.95,"basis":"announcement|report|question","event":"known event id or null","changed":[],"change":null,"eventKey":"stable lowercase identity of this action: class/subject/date/change","dueAt":"ISO8601 timestamp with timezone offset or null","sources":["message ID"]}],"memories":[{"key":"stable fact key","value":"durable fact","sources":["message ID"]}]}.
+Schema (all fields required): {"overview":"brief topic overview", "findings":[{"title":"short title","detail":"what parents need to know/do, include dates","priority":"routine|important|urgent","actionable":true,"confidence":0.95,"basis":"announcement|report|question","event":"known event id or null","changed":[],"change":null,"eventKey":"stable lowercase identity of what this is about: class/subject/date; a notice and its later correction or cancellation share it, different tasks do not","dueAt":"ISO8601 timestamp with timezone offset or null","sources":["message ID"]}],"memories":[{"key":"stable fact key","value":"durable fact","sources":["message ID"]}]}.
 Use empty arrays for no findings or no memory. Include routine topics in overview, actionable and significant topics in findings.`, { context, earlier, messages });
     // An invented ID beside a real one costs nothing: the claim still has its evidence. A
     // claim left with none is refused, along with the reply that made it.

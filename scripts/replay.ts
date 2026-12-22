@@ -4,7 +4,8 @@
  *
  *   LLM_BASE_URL=… LLM_API_KEY=… LLM_MODEL=… tsx scripts/replay.ts HISTORY.sqlite OUT.sqlite FROM TO [--active | --digest]
  *
- * HISTORY is a copy of the service database and is opened read-only; OUT must not exist.
+ * HISTORY is a copy of the service database and is opened read-only; OUT must not exist. Rules
+ * come from config.json or CONFIG_PATH, as they do for the service.
  * --active only analyses the moments in which the live service had found something to act on,
  * which is enough to compare what gets repeated and far cheaper than every message.
  * --digest writes the digest for the period instead.
@@ -13,7 +14,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
-import { validateConfig } from '../src/config.js';
+import { loadConfig } from '../src/config.js';
 import { FamilyService, isQuiet } from '../src/service.js';
 import type { Analysis, Message } from '../src/types.js';
 
@@ -27,7 +28,7 @@ const history = new DatabaseSync(historyPath, { readOnly: true });
 const store = new Store(outPath);
 const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE } = process.env;
 const model = new JsonModel({ llmBaseUrl: LLM_BASE_URL.replace(/\/$/, ''), llmApiKey: LLM_API_KEY, llmModel: LLM_MODEL, llmJsonMode: LLM_JSON_MODE !== 'false' });
-const config = validateConfig({});
+const config = loadConfig();
 const service = new FamilyService(store, config, model, ['parent']);
 
 for (const key of ['groups:selected', 'family:members']) {
@@ -35,6 +36,8 @@ for (const key of ['groups:selected', 'family:members']) {
   if (row) store.set(key, JSON.parse(String(row.value)));
 }
 for (const m of history.prepare('SELECT key,value FROM memory WHERE confirmed=1').all()) store.remember(String(m.key), String(m.value), true);
+
+if (!service.groups.length) throw new Error('No groups are configured in HISTORY or config.json');
 
 const POLL = config.alertPollSeconds * 1000;
 const activeAt = new Map<string, number[]>();

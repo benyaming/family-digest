@@ -65,7 +65,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL,
+        id INTEGER PRIMARY KEY AUTOINCREMENT, occurrence INTEGER NOT NULL, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL,
         due_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
@@ -189,18 +189,30 @@ export class Store {
       WHERE excluded.confirmed=1 OR memory.confirmed=0`).run(key, value, +confirmed, JSON.stringify(sources), now);
   }
   /** What the parents already know and might hear about again, most recently touched first. */
-  openEvents(now = Date.now(), limit = 40): FamilyEvent[] {
-    return this.db.prepare(`SELECT id,title,told,children,due_at dueAt,created_at createdAt,updated_at updatedAt FROM events
-      WHERE updated_at>? OR due_at>? ORDER BY updated_at DESC,id DESC LIMIT ?`)
+  /**
+   * What can still be repeated, changed or called off: told or mentioned within two weeks, not
+   * yet past, or still queued. The limit only bounds the prompt; it is several times what a
+   * family's groups produce in two weeks.
+   */
+  openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
+    return this.db.prepare(`SELECT id,occurrence,title,told,children,due_at dueAt,created_at toldAt FROM events
+      WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY updated_at DESC,id DESC LIMIT ?`)
       .all(now - 14 * 86400000, now - 86400000, limit).map(row => ({ ...row, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
   }
-  addEvent(event: Pick<FamilyEvent, 'title' | 'told' | 'children' | 'dueAt'>, now = Date.now()): number {
-    return Number(this.db.prepare('INSERT INTO events(title,told,children,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?)')
-      .run(event.title, event.told, JSON.stringify(event.children), event.dueAt, now, now).lastInsertRowid);
+  private static queuedEvents = 'SELECT event_id FROM outbox WHERE sent_at IS NULL AND event_id IS NOT NULL';
+  /** Without an occurrence the event is the first of its own. */
+  addEvent(event: Pick<FamilyEvent, 'title' | 'told' | 'children' | 'dueAt'> & { occurrence?: number }, now = Date.now()): number {
+    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,due_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
+      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), event.dueAt, now, now).lastInsertRowid);
+    if (!event.occurrence) this.db.prepare('UPDATE events SET occurrence=id WHERE id=?').run(id);
+    return id;
   }
-  updateEvent(event: FamilyEvent, now = Date.now()) {
-    this.db.prepare('UPDATE events SET title=?,told=?,children=?,due_at=?,updated_at=? WHERE id=?')
-      .run(event.title, event.told, JSON.stringify(event.children), event.dueAt, now, event.id);
+  /** Talk about an event keeps it known, so that a reminder weeks later is still a repeat. */
+  mentionEvent(occurrence: number, now = Date.now()) { this.db.prepare('UPDATE events SET updated_at=? WHERE occurrence=?').run(now, occurrence); }
+  /** Leaves an event with the children it still describes, or drops it when there are none. */
+  narrowEvent(id: number, children: string[]) {
+    if (children.length) this.db.prepare('UPDATE events SET children=? WHERE id=?').run(JSON.stringify(children), id);
+    else this.db.prepare('DELETE FROM events WHERE id=?').run(id);
   }
   /** Takes back what is still queued about an event for one chat, so newer facts can replace it. */
   withdraw(eventId: number, chatId: string): { urgent: boolean } | undefined {
@@ -239,7 +251,9 @@ export class Store {
     this.transaction(() => {
       this.db.prepare('DELETE FROM messages WHERE timestamp<?').run(before);
       this.db.prepare('DELETE FROM analyses WHERE created_at<?').run(before);
-      this.db.prepare('DELETE FROM events WHERE updated_at<?').run(before);
+      // An event outlives its retention while its notice is queued or its day is ahead: without
+      // it, a cancellation could no longer take that notice back.
+      this.db.prepare(`DELETE FROM events WHERE updated_at<? AND (due_at IS NULL OR due_at<?) AND id NOT IN (${Store.queuedEvents})`).run(before, now - 86400000);
       this.db.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND created_at<?').run(before);
       this.db.prepare('DELETE FROM memory WHERE confirmed=0 AND updated_at<?').run(before);
     });
