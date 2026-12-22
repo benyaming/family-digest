@@ -995,7 +995,7 @@ test('two changes of one event in one reply are one message, told in the order t
   await service.analyzePending(now);
   const sent = store.db.prepare('SELECT text,urgent FROM outbox WHERE sent_at IS NULL').all() as { text: string; urgent: number }[];
   assert.equal(sent.length, 2, 'one message for each parent');
-  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nИзменилось: Выезд в 09:00\. Экскурсии не будет\./);
+  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nИзменилось: Выезд в 09:00\.\nЭкскурсии не будет\./);
   assert.equal(sent[0]!.urgent, 1);
   store.close();
 });
@@ -1110,6 +1110,47 @@ test('a matter parents raise is told when it starts and when staff answers it, a
     if (expected) assert.match(sent[0]!, expected, name);
     markSent(store);
   }
+  store.close();
+});
+test('once staff has answered, an urgent report that the answer no longer holds is told; other talk is not', async () => {
+  const cases: [string, Partial<Finding>['priority'], Partial<Finding>, number][] = [
+    ['urgent answer, urgent change', 'urgent', { priority: 'urgent', changed: ['place'], change: 'Северные ворота закрыты.' }, 1],
+    ['plain answer, urgent change', 'important', { priority: 'urgent', changed: ['place'], change: 'Северные ворота закрыты.' }, 1],
+    ['plain answer, new emergency', 'important', { priority: 'urgent', detail: 'Ребёнку плохо.' }, 1],
+    ['urgent answer, urgent repeat', 'urgent', { priority: 'urgent' }, 0],
+    ['urgent answer, plain addition', 'urgent', { changed: ['place'], change: 'Там очередь.' }, 0],
+  ];
+  for (const [name, answered, fields, expected] of cases) {
+    const { service, store } = script({ start: () => [{ basis: 'report', priority: 'urgent', title: 'Автобус сломался' }],
+      answer: (_, event) => [{ event, priority: answered, title: 'Забрать у северных ворот' }], then: (_, event) => [{ event, basis: 'report', ...fields }] });
+    await read(service, 'start'); await read(service, 'answer', { timestamp: now - 40000 }); markSent(store);
+    await read(service, 'then', { timestamp: now - 30000 });
+    assert.equal(texts(store).length, expected, name);
+    store.close();
+  }
+});
+test('staff has the last word on what a parent said in the same batch', async () => {
+  const batch = async (parent: Partial<Finding>) => {
+    const { service, store } = script({ a: () => [{ title: 'Выезд в 08:00' }], parent: (_, event) => [{ event, basis: 'report', title: 'Выезд в 09:00', ...parent }],
+      staff: (_, event) => [{ event, title: 'Выезд в 08:00', detail: 'Выезд в 08:00, как и было.' }] });
+    await read(service, 'a'); markSent(store);
+    service.ingest([fixture('parent', { timestamp: now - 50000 }), fixture('staff', { timestamp: now - 40000 })]);
+    await service.analyzePending(now);
+    const sent = texts(store); store.close(); return sent;
+  };
+  const [told, ...rest] = await batch({ changed: ['time'], change: 'Выезд в 09:00.' });
+  assert.equal(rest.length, 0);
+  assert.match(told!, /<b>А: Выезд в 08:00<\/b>\nИзменилось: Выезд в 09:00\.\nСо слов родителей\.\nВыезд в 08:00, как и было\.$/);
+  assert.deepEqual(await batch({}), [], 'and when neither changes anything, nothing is sent');
+});
+test('the model is told when the message behind an event was written, not when it was read', async () => {
+  const seen: number[] = [];
+  const { service, store } = script({ off: () => [{ ...cancellation, changed: [], change: null }], late: () => [] });
+  const analyze = service.model.analyze.bind(service.model);
+  service.model.analyze = (messages, context, earlier) => { seen.push(...(context as { knownEvents: { told: { saidAt: number }[] }[] }).knownEvents.flatMap(e => e.told.map(t => t.saidAt))); return analyze(messages, context, earlier); };
+  await read(service, 'off', { timestamp: now - 3600000 });
+  await read(service, 'late', { chatId: second, timestamp: now - 7200000 });
+  assert.deepEqual(seen, [now - 3600000]);
   store.close();
 });
 test('an unsure finding about what only another child’s parents were told is not sent', async () => {
@@ -1262,7 +1303,7 @@ test('an unreadable change is still a change, and an absent one is not', () => {
 });
 test('retention keeps an event while its notice is queued or its day is ahead', () => {
   const store = new Store(':memory:'), old = now - 40 * 86400000;
-  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false }, old);
+  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false, saidAt: old }, old);
   const queued = add('queued', null); add('ahead', now + 86400000); add('over', now - 5 * 86400000); add('undated', null);
   store.enqueue('k', '111', 'text', false, false, old, 'HTML', queued);
   store.prune(30, now);

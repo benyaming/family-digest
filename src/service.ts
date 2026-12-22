@@ -212,7 +212,7 @@ export class FamilyService {
           const knownEvents = [...this.knownEvents(now)].map(([id, events]) => {
             const own = this.toldFor(events, this.audience(group));
             return { id, told: (own.length ? own : events).map(e => ({ children: e.children, title: e.title, text: e.told, basis: e.basis,
-              toldAt: new Date(e.toldAt).toISOString(), dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
+              saidAt: e.saidAt, dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
           });
           for (const fragment of chunkMessages(unit, this.config.chunkCharacters)) {
             analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents }, context));
@@ -238,7 +238,7 @@ export class FamilyService {
             const decision = hash(`${group.id}:${unit.map(m => `${m.id}:${m.revision}`).join(',')}`);
             // Keyed by the decision, so re-running a unit that never committed cannot
             // deliver the same notice twice.
-            for (const [ordinal, finding] of this.decide(unit, analyses, this.audience(current), now).entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now);
+            for (const [ordinal, finding] of this.decide(unit, analyses, this.audience(current), now).entries()) this.tell(current, finding, `alert:${decision}:${ordinal}`, now, Math.max(...unit.filter(m => finding.sources.includes(m.id)).map(m => m.timestamp)));
           });
         } catch (error) {
           // A unit that lost its race is not a failure worth reporting: its messages are
@@ -253,9 +253,13 @@ export class FamilyService {
   private changeIn(finding: Finding) {
     return finding.change?.trim() || (finding.changed.length ? finding.detail : '');
   }
-  /** More of what parents say about a matter they raised, unless it has become an emergency. */
+  /**
+   * More of what parents say about a matter they raised, unless it has become an emergency or,
+   * once staff gave instructions, somebody on the spot urgently reports that they no longer hold.
+   */
   private talk(finding: Finding, event: FamilyEvent) {
-    return finding.basis === 'report' && event.basis !== 'announcement' && (event.urgent || finding.priority !== 'urgent');
+    if (finding.basis !== 'report' || event.basis === 'announcement') return false;
+    return finding.priority !== 'urgent' || (event.urgent && !(event.basis === 'answered' && this.changeIn(finding)));
   }
   /** Staff speaking for the first time to what parents raised. */
   private answers(finding: Finding, event: FamilyEvent) { return finding.basis !== 'report' && event.basis === 'report'; }
@@ -320,7 +324,11 @@ export class FamilyService {
       const { event } = next.finding;
       const first = decided.find(d => d.finding.event === event && (!!event || d.at === next.at || [...next.keys].some(key => d.keys.has(key))));
       if (!first) { decided.push(next); continue; }
-      first.finding = this.together(first.finding, next.finding, event ? !!this.changeIn(next.finding) : first.at !== next.at);
+      // Staff has the last word on what a parent has just said, even when it only confirms
+      // what was known before.
+      const settles = !!event && first.finding.basis === 'report' && next.finding.basis !== 'report' && !!this.changeIn(first.finding);
+      const last = settles && !this.changeIn(next.finding) ? { ...next.finding, change: next.finding.detail } : next.finding;
+      first.finding = this.together(first.finding, last, event ? !!this.changeIn(last) : first.at !== next.at);
       first.at = next.at;
       for (const key of next.keys) first.keys.add(key);
     }
@@ -336,7 +344,7 @@ export class FamilyService {
     const lead = corrects ? next : first;
     return { ...lead,
       detail: corrects ? `${next.detail}\nРаньше: ${first.title}. ${first.detail}` : `${first.detail}\n• ${next.title}. ${next.detail}`,
-      change: [this.changeIn(first), this.changeIn(next)].filter(Boolean).join(' ') || null,
+      change: [this.changeIn(first), this.changeIn(next)].filter(Boolean).join('\n') || null,
       dueAt: corrects ? next.dueAt ?? first.dueAt
         : [first.dueAt, next.dueAt].filter(at => at !== null).sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null,
       priority: [first, next].some(f => f.priority === 'urgent') ? 'urgent' : lead.priority };
@@ -351,7 +359,7 @@ export class FamilyService {
    * A queued message speaks for exactly one event, so that taking it back or changing it
    * never touches what another child's parents were told.
    */
-  private tell(group: Group, finding: Finding, key: string, now: number) {
+  private tell(group: Group, finding: Finding, key: string, now: number, saidAt: number) {
     const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
     const dueAt = Number.isFinite(due) ? due : null;
     const urgent = finding.priority === 'urgent';
@@ -368,7 +376,7 @@ export class FamilyService {
       // asked for less, or for more.
       const children = events.length ? untold : audience;
       const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt,
-        basis: finding.basis === 'report' ? 'report' : 'announcement', urgent }, now);
+        basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt }, now);
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
     }
     for (const event of this.toldFor(events, audience)) {
@@ -384,7 +392,9 @@ export class FamilyService {
       const children = !audience.length ? event.children : event.children.length ? event.children.filter(child => audience.includes(child)) : audience;
       const others = event.children.filter(child => !children.includes(child));
       const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children,
-        dueAt: dueAt ?? event.dueAt, basis: this.answers(finding, event) ? 'answered' : event.basis, urgent: urgent || event.urgent }, now);
+        dueAt: dueAt ?? event.dueAt, basis: this.answers(finding, event) ? 'answered' : event.basis,
+        // An answer closes the emergency: the next one is news again.
+        urgent: urgent || (event.urgent && !this.answers(finding, event)), saidAt: Math.max(saidAt, event.saidAt) }, now);
       for (const recipient of this.recipients) {
         // What is still queued is out of date. It leaves with its replacement, which then has
         // to stand on its own: this parent has not read the original.
