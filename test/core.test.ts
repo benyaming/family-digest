@@ -1136,6 +1136,39 @@ test('what was told never takes more room than a message, and what is ahead stay
   assert.ok(sizes[0]! <= 4000, String(sizes[0]));
   store.close();
 });
+test('a group turned off while a digest is being written is not sent again', async () => {
+  for (const off of [[group], [group, second]]) {
+    const read: string[] = []; let digested: string[] | undefined;
+    const { service, store } = setup({
+      analyze: async messages => {
+        read.push(messages[0]!.chat_id);
+        if (messages[0]!.chat_id === second) service.setGroups(service.groups.filter(g => !off.includes(g.id)));
+        return { overview: 'Обзор', memories: [], findings: [] };
+      },
+      digest: async groups => { digested = groups.map(g => g.group); return { actions: [], groups: [{ group: 1, summary: 'Итог.' }] }; },
+    }, { ...twoChildren, chunkCharacters: 4000 });
+    service.ingest([fixture('a', { timestamp: now - 50000 }), fixture('b', { chatId: second, timestamp: now - 40000, text: 'א'.repeat(6000) })]);
+    const { text } = await service.summarize(now - 3600000, now);
+    if (off.length === 1) { assert.deepEqual(digested, ['Сад']); assert.match(text, /• Сад: Итог\./); assert.equal(read.length, 3); }
+    else { assert.equal(digested, undefined, 'nothing is left to ask about'); assert.match(text, /Ничего важного/); assert.equal(read.length, 2); }
+    store.close();
+  }
+});
+test('a group turned off while a long message is being read takes its words out of the next request', async () => {
+  for (const off of [group, second]) {
+    const seen: string[][] = [];
+    const { service, store } = setup({ analyze: async (messages, context) => {
+      if (messages[0]!.external_id === 'a') return analysis(messages);
+      seen.push(knownOf(context).map(e => e.id));
+      service.setGroups(service.groups.filter(g => g.id !== off));
+      return { overview: '', memories: [], findings: [] };
+    } }, { ...twoChildren, chunkCharacters: 4000 });
+    service.ingest([fixture('a', { timestamp: now - 50000 }), fixture('long', { chatId: second, timestamp: now - 40000, text: 'א'.repeat(6000) })]);
+    await service.analyzePending(now);
+    assert.deepEqual(seen, off === group ? [['e1'], []] : [['e1']]);
+    store.close();
+  }
+});
 test('an old post edited today is read; one left as it was is not', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });

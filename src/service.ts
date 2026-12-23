@@ -90,6 +90,25 @@ export class FamilyService {
     for (const e of this.store.openEvents(now)) if (e.chats.every(id => chats.includes(id))) occurrences.set(`e${e.occurrence}`, [...(occurrences.get(`e${e.occurrence}`) ?? []), e]);
     return occurrences;
   }
+  /**
+   * The known events as the model is shown them: what was told for this group's children.
+   * What another child's parents know only helps to recognise the event.
+   */
+  private shownEvents(group: Group, now: number) {
+    let room = this.config.chunkCharacters;
+    return [...this.knownEvents(now)].map(([id, events]) => {
+      const own = this.toldFor(events, this.audience(group));
+      return { id, told: (own.length ? own : events).map(e => ({ children: e.children, title: e.title, text: e.told, basis: e.basis,
+        saidAt: e.saidAt, dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
+    }).filter(event => {
+      // What was told may take as much room as a message, or a model with a small window
+      // could read nothing at all. What is queued or ahead was put first.
+      const size = JSON.stringify(event).length;
+      if (size > room) return false;
+      room -= size;
+      return true;
+    });
+  }
   /** Whose parents a group speaks to. One with nobody assigned speaks to the whole family. */
   private audience(group: Group) { return group.children.length ? group.children : this.family.map(kid => kid.name); }
   /** The events that already told something for one of these children. */
@@ -139,23 +158,26 @@ export class FamilyService {
     const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1);
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
     const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
-    const notes: DigestGroup[] = [];
+    const read: { id: string; note: DigestGroup }[] = [];
     for (const group of groups) {
       const selected = messages.filter(m => m.chat_id === group.id);
       if (!selected.length) continue;
       const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
       for (const chunk of chunkMessages(selected, this.config.chunkCharacters)) {
+        if (!this.chatIds.includes(group.id)) break;
         const analysis = await this.model.analyze(chunk, this.context(group, to));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
         note.overviews.push(analysis.overview);
         note.findings.push(...analysis.findings.map(({ title, detail, actionable, dueAt }) => ({ title, detail, actionable, dueAt })));
       }
-      notes.push(note);
+      read.push({ id: group.id, note });
     }
     const parts = [`Сводка · ${date(from)} — ${date(to)}`];
     if (!messages.length) parts.push('За этот период в сохранённой истории сообщений нет.');
     else {
-      const digest = await this.model.digest(notes, this.context(undefined, to));
+      // A group turned off while the others were being read is left out from here on.
+      const notes = read.filter(r => this.chatIds.includes(r.id)).map(r => r.note);
+      const digest = notes.length ? await this.model.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
       if (digest.actions.length) parts.push('\nСделать', ...digest.actions.map(a => `☐ ${a.who ? `${a.who}: ` : ''}${a.text}`));
       const told = digest.groups.filter(g => notes[g.group - 1]);
       if (told.length) parts.push('\nВ группах', ...told.map(g => `• ${notes[g.group - 1]!.group}: ${g.summary}`));
@@ -188,28 +210,15 @@ export class FamilyService {
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
             .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
           const context = earlier.reverse().filter(m => m.text.length < 2000);
-          // Compared with what was told for this group's children. What another child's
-          // parents know only helps to recognise the event.
-          let room = this.config.chunkCharacters;
-          const knownEvents = [...this.knownEvents(now)].map(([id, events]) => {
-            const own = this.toldFor(events, this.audience(group));
-            return { id, told: (own.length ? own : events).map(e => ({ children: e.children, title: e.title, text: e.told, basis: e.basis,
-              saidAt: e.saidAt, dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
-          }).filter(event => {
-            // What was told may take as much room as a message, or a model with a small window
-            // could read nothing at all. What is queued or ahead was put first.
-            const size = JSON.stringify(event).length;
-            if (size > room) return false;
-            room -= size;
-            return true;
-          });
           // A message larger than one model call is split. Every fragment is analysed and
           // their findings are collected into one decision, so an action in the first part
           // and an unrelated one in the last both survive, and neither is published until
           // the whole message has been read.
           const analyses: Analysis[] = [];
           for (const fragment of chunkMessages([message], this.config.chunkCharacters)) {
-            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents }, context));
+            // Asked anew each time: this group or another may have been turned off meanwhile.
+            if (!this.chatIds.includes(group.id)) throw new StaleMessage();
+            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context));
           }
           this.store.transaction(() => {
             // Selection and alert permission are read here, not captured before the model
