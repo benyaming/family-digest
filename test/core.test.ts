@@ -624,7 +624,7 @@ test('a long notice is one decision: an action in its first part and another in 
   assert.equal(store.stats().pendingAnalysis, 0, 'and the message is settled once, as a whole');
   store.close();
 });
-test('a unit that fails partway publishes nothing, and its retry publishes once', async () => {
+test('a message that fails partway publishes nothing, and its retry publishes once', async () => {
   let attempt = 0, calls = 0;
   const { service, store } = setup({ analyze: async messages => {
     calls++;
@@ -679,14 +679,14 @@ test('a message edited while the model is running abandons that analysis rather 
 test('an already completed message cannot be completed twice', () => {
   const { service, store } = setup();
   service.ingest([fixture('a'), fixture('b')]);
-  const rows = store.pending([group]);
-  const targets = rows.map(m => ({ id: m.id, revision: m.revision }));
-  assert.equal(store.completeUnit(targets), true, 'the first claim succeeds');
-  assert.equal(store.completeUnit(targets), false, 'the second finds nothing pending at that revision');
+  const [a, b] = store.pending([group]);
+  assert.equal(store.complete(a!, [b!]), true, 'the first claim succeeds');
+  assert.equal(store.complete(a!), false, 'the second finds nothing pending at that revision');
   // A stale revision is refused even when the row is pending again.
   store.db.prepare('UPDATE messages SET analyzed=0,revision=revision+1').run();
-  assert.equal(store.completeUnit(targets), false, 'and a superseded revision is refused');
-  assert.equal(store.completeUnit(store.pending([group]).map(m => ({ id: m.id, revision: m.revision }))), true);
+  assert.equal(store.complete(a!), false, 'and a superseded revision is refused');
+  const fresh = store.pending([group]).find(m => m.id === a!.id)!;
+  assert.equal(store.complete(fresh, [b!]), false, 'so is one read beside text that has since changed');
   store.close();
 });
 function knownOf(context: unknown) { return (context as { knownEvents?: { id: string; told: { children: string[]; title: string; text: string }[] }[] }).knownEvents ?? []; }
@@ -979,36 +979,55 @@ test('earlier messages reach the model apart from the new ones, and a finding ab
   assert.equal(store.stats().pendingDelivery, 0);
   store.close();
 });
-test('two changes of one event in one reply are one message, told in the order they were said', async () => {
-  let step = 0;
-  const { service, store } = setup({ analyze: async messages => {
-    const base = analysis(messages).findings[0]!;
-    if (!step++) return { overview: '', memories: [], findings: [base] };
-    const [moved, off] = messages.map(m => m.id);
-    // The model puts what is urgent first; the cancellation was nevertheless said last.
-    return { overview: '', memories: [], findings: [
-      { ...base, title: 'Экскурсия отменена', priority: 'urgent' as const, event: 'e1', changed: ['cancelled'], change: 'Экскурсии не будет.', sources: [off!] },
-      { ...base, title: 'Экскурсия в 09:00', event: 'e1', changed: ['time'], change: 'Выезд в 09:00.', sources: [moved!] }] };
-  } });
-  service.ingest([fixture('trip')]); await service.analyzePending(now);
-  store.db.prepare('UPDATE outbox SET sent_at=?').run(now);
-  service.ingest([fixture('moved', { timestamp: now - 30000 }), fixture('off', { timestamp: now - 20000 })]);
+test('changes that arrive together are one message that leads with the last of them', async () => {
+  const { service, store } = script({ trip: () => [{}],
+    moved: (_, event) => [{ event, title: 'Экскурсия в 09:00', changed: ['time'], change: 'Выезд в 09:00.' }],
+    off: (_, event) => [{ event, title: 'Экскурсия отменена', priority: 'urgent', changed: ['cancelled'], change: 'Экскурсии не будет.' }] }, {});
+  await read(service, 'trip'); markSent(store);
+  service.ingest([fixture('off', { timestamp: now - 20000 }), fixture('moved', { timestamp: now - 30000 })]);
   await service.analyzePending(now);
-  const sent = store.db.prepare('SELECT text,urgent FROM outbox WHERE sent_at IS NULL').all() as { text: string; urgent: number }[];
+  const sent = outbox(store).filter(r => r.sent_at === null);
   assert.equal(sent.length, 2, 'one message for each parent');
-  assert.match(sent[0]!.text, /<b>Ребёнок: Экскурсия отменена<\/b>\nЭкскурсии не будет\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.$/);
-  assert.equal(sent[0]!.urgent, 1);
+  assert.match(sent[0]!.text, /^🚨 <b>Ребёнок: Экскурсия отменена<\/b>\nЭкскурсии не будет\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.$/);
   store.close();
 });
-test('a notice and its cancellation read together are one message that leads with the cancellation', async () => {
-  const { service, store } = setup({ analyze: async messages => ({ overview: '', memories: [], findings: messages.map((m, i) => ({
-    ...analysis(messages).findings[0]!, title: i ? 'Экскурсия отменена' : 'Экскурсия завтра', detail: i ? 'Дети учатся как обычно.' : 'Взять воду.',
-    priority: i ? 'urgent' as const : 'important' as const, sources: [m.id] })).reverse() }) });
-  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
+test('a notice and its cancellation in one pass are one message, however faintly the cancellation is rated', async () => {
+  for (const rated of [{ priority: 'urgent' as const }, { actionable: false }, { confidence: 0.3 }]) {
+    const { service, store } = script({ trip: () => [{ title: 'Экскурсия завтра', detail: 'Взять воду.' }],
+      off: (_, event) => [{ event, title: 'Экскурсия отменена', detail: '', changed: ['cancelled'], change: 'Дети учатся как обычно.', ...rated }] }, {});
+    service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
+    await service.analyzePending(now);
+    assert.equal(outbox(store).length, 2, 'one message for each parent');
+    assert.match(texts(store)[0]!, /<b>Ребёнок: Экскурсия отменена<\/b>\nДети учатся как обычно\.\nРаньше: Экскурсия завтра\. Взять воду\.$/);
+    store.close();
+  }
+});
+test('a trip called off and put back on in one pass is told as on again', async () => {
+  const { service, store } = script({ trip: () => [{}], off: (_, event) => [{ event, ...cancellation }],
+    on: (_, event) => [{ event, title: 'Экскурсия состоится', changed: ['reinstated'], change: 'Экскурсия состоится, как планировали.' }] });
+  await read(service, 'trip'); markSent(store);
+  service.ingest([fixture('off', { timestamp: now - 50000 }), fixture('on', { timestamp: now - 40000 })]);
   await service.analyzePending(now);
-  const sent = outbox(store);
-  assert.equal(sent.length, 2, 'one message for each parent');
-  assert.match(sent[0]!.text, /^🚨 <b>Ребёнок: Экскурсия отменена<\/b>\nДети учатся как обычно\.\nРаньше: Экскурсия завтра\. Взять воду\.$/);
+  assert.equal(texts(store).length, 1);
+  assert.match(texts(store)[0]!, /<b>А: Экскурсия состоится<\/b>\nЭкскурсия состоится, как планировали\.\nРаньше: [\s\S]*Изменилось: Поездка отменена\.$/);
+  store.close();
+});
+test('each message is read alone, after what was said before it, with what that has told', async () => {
+  const seen: { read: string[]; earlier: string[]; known: string[] }[] = [];
+  const { service, store } = setup({ analyze: async (messages, context, earlier = []) => {
+    seen.push({ read: messages.map(m => m.external_id), earlier: earlier.map(m => m.external_id), known: knownOf(context).flatMap(e => e.told.map(t => t.title)) });
+    return messages[0]!.external_id === 'a' ? analysis(messages) : { overview: '', memories: [], findings: [] };
+  } });
+  // The last two were sent within one second.
+  service.ingest([fixture('c', { timestamp: now - 30000 }), fixture('b', { timestamp: now - 30000 }), fixture('a', { timestamp: now - 40000 })]);
+  await service.analyzePending(now);
+  const title = seen[1]!.known;
+  assert.equal(title.length, 1);
+  const [, second, third] = seen;
+  assert.deepEqual(seen[0], { read: ['a'], earlier: [], known: [] });
+  assert.deepEqual(second!.earlier, ['a'], 'not the one of the same second that is still to be read');
+  assert.deepEqual([...third!.earlier].sort(), ['a', ...second!.read].sort());
+  assert.deepEqual(third!.known, title);
   store.close();
 });
 test('another child is told in the words of their own group, not in those still queued for the first', async () => {
@@ -1133,22 +1152,22 @@ test('once staff has answered, an urgent report is news again; other talk is not
 test('an emergency is told whatever else is read with it, and its answer closes it', async () => {
   const report = (event: string | null, title: string, fields: Partial<Finding> = {}): Partial<Finding>[] => [{ event, title, detail: `${title}.`, basis: 'report', priority: 'urgent', eventKey: 'gate', dueAt: null, ...fields }];
   const staff = (event: string | null, title: string, fields: Partial<Finding> = {}) => report(event, title, { basis: 'announcement', priority: 'important', ...fields });
-  // Each step is one batch. The expected headlines are what one parent receives after it.
+  // Each step is one pass. The expected headlines are what one parent receives after it.
   const runs: [string, [string, (event: string | null) => Partial<Finding>[]][][], string[][]][] = [
     ['beside a staff repeat', [[['r', e => report(e, 'Заперто', { priority: 'important' })]], [['s', e => staff(e, 'Откроют в 9')]],
       [['ill', e => report(e, 'Ребёнку плохо')], ['again', e => staff(e, 'Откроют в 9')]]], [['Заперто'], ['Откроют в 9'], ['Откроют в 9']]],
     ['after a staff repeat', [[['r', e => report(e, 'Заперто', { priority: 'important' })]], [['s', e => staff(e, 'Откроют в 9')]],
       [['again', e => staff(e, 'Откроют в 9')], ['ill', e => report(e, 'Ребёнку плохо')]]], [['Заперто'], ['Откроют в 9'], ['Ребёнку плохо']]],
-    ['contradicting an answer of the same batch', [[['r', e => report(e, 'Заперто')]],
+    ['contradicting an answer of the same pass', [[['r', e => report(e, 'Заперто')]],
       [['s', e => staff(e, 'Откроют в 9')], ['no', e => report(e, 'Не откроют', { changed: ['cancelled'], change: 'Забирайте детей.' })]]], [['Заперто'], ['Не откроют']]],
     ['answered again', [[['r', e => report(e, 'Заперто')]], [['s', e => staff(e, 'Откроют в 9')]], [['ill', e => report(e, 'Ребёнку плохо')]],
       [['ok', e => staff(e, 'Всё в порядке')]], [['more', e => report(e, 'Ещё одному плохо')]]], [['Заперто'], ['Откроют в 9'], ['Ребёнку плохо'], ['Всё в порядке'], ['Ещё одному плохо']]],
   ];
-  for (const [name, batches, expected] of runs) {
-    const { service, store } = script(Object.fromEntries(batches.flat().map(([id, reply]) => [id, (_: Finding, event: string | null) => reply(event)])));
+  for (const [name, passes, expected] of runs) {
+    const { service, store } = script(Object.fromEntries(passes.flat().map(([id, reply]) => [id, (_: Finding, event: string | null) => reply(event)])));
     let at = now - 60000;
-    for (const [i, batch] of batches.entries()) {
-      service.ingest(batch.map(([id]) => fixture(id, { timestamp: at += 1000 }))); await service.analyzePending(now);
+    for (const [i, pass] of passes.entries()) {
+      service.ingest(pass.map(([id]) => fixture(id, { timestamp: at += 1000 }))); await service.analyzePending(now);
       const sent = texts(store);
       assert.deepEqual(sent.map(t => /<b>А: (.*)<\/b>/.exec(t)![1]), expected[i], `${name}, step ${i}`);
       // Whichever of the two was said last leads; the emergency is in the message either way.
@@ -1158,19 +1177,19 @@ test('an emergency is told whatever else is read with it, and its answer closes 
     store.close();
   }
 });
-test('staff has the last word on what a parent said in the same batch', async () => {
-  const batch = async (parent: Partial<Finding>) => {
+test('staff has the last word on what a parent said just before', async () => {
+  const pass = async (parent: Partial<Finding>, staff: Partial<Finding>) => {
     const { service, store } = script({ a: () => [{ title: 'Выезд в 08:00' }], parent: (_, event) => [{ event, basis: 'report', title: 'Выезд в 09:00', ...parent }],
-      staff: (_, event) => [{ event, title: 'Выезд в 08:00', detail: 'Выезд в 08:00, как и было.' }] });
+      staff: (_, event) => [{ event, title: 'Выезд в 08:00', detail: 'Выезд в 08:00, как и было.', ...staff }] });
     await read(service, 'a'); markSent(store);
     service.ingest([fixture('parent', { timestamp: now - 50000 }), fixture('staff', { timestamp: now - 40000 })]);
     await service.analyzePending(now);
     const sent = texts(store); store.close(); return sent;
   };
-  const [told, ...rest] = await batch({ changed: ['time'], change: 'Выезд в 09:00.' });
+  const [told, ...rest] = await pass({ changed: ['time'], change: 'Выезд в 09:00.' }, { changed: ['time'], change: 'Выезд в 08:00, как и было.' });
   assert.equal(rest.length, 0);
   assert.match(told!, /<b>А: Выезд в 08:00<\/b>\nВыезд в 08:00, как и было\.\nРаньше: [\s\S]*Изменилось: Выезд в 09:00\.\nСо слов родителей\.$/);
-  assert.deepEqual(await batch({}), [], 'and when neither changes anything, nothing is sent');
+  assert.deepEqual(await pass({}, {}), [], 'and when neither changes anything, nothing is sent');
 });
 /** Delivers an edit or a deletion the way WhatsApp does: as a message of its own, with its own time. */
 function editBy(service: FamilyService, id: string, at: number, text?: string, delivered = at) {
@@ -1309,14 +1328,14 @@ test('a backlog is read in the order it was said, across groups', async () => {
   const { service, store } = setup({ analyze: async messages => { order.push(...messages.map(m => m.external_id)); return { overview: '', memories: [], findings: [] }; } }, twoChildren);
   service.ingest([fixture('fourth', { timestamp: now - 10000 }), fixture('third', { timestamp: now - 20000 }), fixture('first', { timestamp: now - 50000 }), fixture('second', { chatId: second, timestamp: now - 30000 })]);
   await service.analyzePending(now);
-  assert.deepEqual(order, ['first', 'second', 'third', 'fourth'], 'a group’s own messages are split where another group spoke');
+  assert.deepEqual(order, ['first', 'second', 'third', 'fourth'], 'whatever the group');
   store.close();
 });
 test('two posts matched to an event already over are both told', async () => {
   const later = now + 2 * 86400000, dueAt = '2026-09-15T17:00:00+03:00';
   const { service, store } = script({ first: () => [{}],
-    time: (_, event) => [{ event, title: 'Тренировка в 17:00', detail: 'Взять кроссовки.', eventKey: 'time', dueAt }],
-    pay: (_, event) => [{ event, title: 'Оплатить форму', detail: '50 шекелей.', eventKey: 'pay', dueAt }] });
+    time: () => [{ event: 'e1', title: 'Тренировка в 17:00', detail: 'Взять кроссовки.', eventKey: 'time', dueAt }],
+    pay: () => [{ event: 'e1', title: 'Оплатить форму', detail: '50 шекелей.', eventKey: 'pay', dueAt }] });
   await read(service, 'first'); markSent(store);
   service.ingest([fixture('time', { timestamp: later - 60000 }), fixture('pay', { timestamp: later - 50000 })]);
   await service.analyzePending(later);
@@ -1324,19 +1343,20 @@ test('two posts matched to an event already over are both told', async () => {
   assert.match(texts(store).join('\n'), /кроссовки[\s\S]*50 шекелей/);
   store.close();
 });
-test('two posts repeating a known event for another child are one message with both', async () => {
-  const { service, store } = script({ a: () => [{}], bring: (_, event) => [{ event, detail: 'Взять воду.' }], wear: (_, event) => [{ event, title: 'Форма', detail: 'Прийти в белом.', eventKey: 'wear' }] });
+test('what a second post adds to an event another child’s parents know joins the first', async () => {
+  const { service, store } = script({ a: () => [{}], bring: (_, event) => [{ event, detail: 'Взять воду.' }],
+    wear: (_, event) => [{ event, title: 'Форма', changed: ['requirement'], change: 'Прийти в белом.' }] });
   await read(service, 'a'); markSent(store);
   service.ingest([fixture('bring', { chatId: second, timestamp: now - 50000 }), fixture('wear', { chatId: second, timestamp: now - 40000 })]);
   await service.analyzePending(now);
   assert.equal(texts(store).length, 1);
-  assert.match(texts(store)[0]!, /Также Б[\s\S]*Взять воду\.\n• Форма\. Прийти в белом\./);
+  assert.match(texts(store)[0]!, /<b>Б: Форма<\/b>\nПрийти в белом\.\nРаньше: [\s\S]*Взять воду\.$/);
   store.close();
 });
 test('a cancellation of the second task of one post joins that post’s message', async () => {
   const { service, store } = script({
     tasks: () => [{ title: 'Собрание', detail: 'В 18:00.', eventKey: 'meeting' }, { title: 'Экскурсия', detail: 'Взять воду.', eventKey: 'trip' }],
-    off: () => [{ title: 'Экскурсия отменена', detail: 'Обычный день.', eventKey: 'trip', priority: 'urgent' }] });
+    off: (_, event) => [{ event, title: 'Экскурсия отменена', changed: ['cancelled'], change: 'Обычный день.', priority: 'urgent' }] });
   service.ingest([fixture('tasks', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
   await service.analyzePending(now);
   assert.equal(texts(store).length, 1);

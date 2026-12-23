@@ -149,18 +149,15 @@ export class Store {
       .all(...chats, limit) as unknown as Message[];
   }
   /**
-   * Completes exactly the message revisions a unit of work claimed, or reports that it cannot.
-   * Every target must still be pending at the revision the work was computed against; if one
-   * was edited or already completed while the model was running, the caller rolls the whole
-   * unit back rather than publishing a decision about text that has since changed.
+   * Completes a message at the revision its analysis read, or reports that it cannot. If the
+   * message was edited or already completed while the model was running, or its context was
+   * edited, the caller rolls back rather than publishing a decision about superseded text.
    */
-  completeUnit(targets: { id: string; revision: number }[], context: { id: string; revision: number }[] = []) {
-    const complete = this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=? AND revision=? AND analyzed=0');
-    for (const target of targets) if (complete.run(target.id, target.revision).changes !== 1) return false;
-    // Context is evidence the unit did not own, so only its identity has to still hold.
+  complete(message: Pick<Message, 'id' | 'revision'>, context: Pick<Message, 'id' | 'revision'>[] = []) {
+    if (this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=? AND revision=? AND analyzed=0').run(message.id, message.revision).changes !== 1) return false;
+    // Context is evidence, not work, so only its text has to still hold.
     const unchanged = this.db.prepare('SELECT 1 FROM messages WHERE id=? AND revision=?');
-    for (const row of context) if (!unchanged.get(row.id, row.revision)) return false;
-    return true;
+    return context.every(row => !!unchanged.get(row.id, row.revision));
   }
   markAnalyzed(ids: string[]) {
     const stmt = this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=?');
