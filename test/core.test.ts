@@ -652,28 +652,21 @@ test('a message that fails partway publishes nothing, and its retry publishes on
   store.close();
 });
 test('a message edited while the model is running abandons that analysis rather than publishing it', async () => {
-  let release: (() => void) | undefined;
-  const held = new Promise<void>(resolve => { release = resolve; });
+  // The teacher corrects the amount while the model is still reading the old text.
+  const read: string[] = [], corrected = 'מחר טיול, להביא 100 ש"ח';
   const { service, store } = setup({ analyze: async messages => {
-    await held;
-    return analysis(messages);
+    read.push(messages[0]!.text);
+    if (read.length === 1) store.db.prepare('UPDATE messages SET text=?,analyzed=0,revision=revision+1 WHERE external_id=?').run(corrected, 'notice');
+    const found = analysis(messages); found.findings[0]!.detail = messages[0]!.text; return found;
   } });
   service.ingest([fixture('notice')]);
-  const running = service.analyzePending(now);
-  // The teacher corrects the amount while the model is still reading the old text.
-  await new Promise(resolve => setTimeout(resolve, 20));
-  store.db.prepare('UPDATE messages SET text=?,analyzed=0,revision=revision+1 WHERE external_id=?')
-    .run('מחר טיול, להביא 100 ש"ח', 'notice');
-  release!();
-  await running;
-  assert.equal(store.stats().pendingDelivery, 0, 'nothing is published about text that has changed');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 0, 'and nothing is recorded');
-  assert.equal(store.stats().pendingAnalysis, 1, 'the corrected text is left to be analysed');
-  assert.equal((store.db.prepare('SELECT revision FROM messages WHERE external_id=?').get('notice') as any).revision, 2);
-
-  // The next pass sees the correction and alerts on it.
   await service.analyzePending(now);
-  assert.equal(store.stats().pendingDelivery, 2);
+  assert.equal(read.length, 2); assert.equal(read[1], corrected, 'the corrected text is read at once');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 1, 'and nothing is recorded about the other');
+  assert.equal(store.stats().pendingAnalysis, 0);
+  const sent = store.db.prepare('SELECT text FROM outbox').all().map(r => String(r.text));
+  assert.equal(sent.length, 2);
+  for (const body of sent) assert.ok(body.includes('100') && !body.includes(read[0]!), body);
   store.close();
 });
 test('an already completed message cannot be completed twice', () => {
@@ -1058,8 +1051,7 @@ test('an outage of the model holds every chat, and neither does an edit made whi
   for (let pass = 0; pass < 500; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
   assert.deepEqual(read, []);
   down = false; edit = true;
-  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'other'], 'the text it read is no longer there');
-  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'off']);
+  await service.analyzePending(now); assert.deepEqual(read, ['trip', 'trip', 'off', 'other'], 'the text it read is no longer there');
   store.close();
 });
 test('messages of one second are read in the order they arrived, in one chat or in several', async () => {
@@ -1074,8 +1066,8 @@ test('messages of one second are read in the order they arrived, in one chat or 
   store.close();
 });
 test('a message a working server always fails on holds its chat for three tries', async () => {
-  // No answer at all is asked for again at once, a bad one on the next pass.
-  for (const [error, passes] of [[new ModelUnavailable('HTTP 500'), 1], [new DOMException('timed out', 'TimeoutError'), 1], [new Error('HTTP 400'), 3]] as const) {
+  // A model that was away is asked again at once, over anything else on the next pass.
+  for (const [error, passes] of [[new ModelUnavailable('HTTP 500'), 1], [new DOMException('timed out', 'TimeoutError'), 3], [new Error('HTTP 400'), 3]] as const) {
     const read: string[] = [];
     const { service, store } = setup({ analyze: async messages => {
       read.push(messages[0]!.external_id);

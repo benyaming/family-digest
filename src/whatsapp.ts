@@ -263,7 +263,8 @@ export class WhatsApp {
   /** The next device linked here is a new one, and has missed what was said since this one was heard. */
   private forgetSession() {
     const { store } = this.service;
-    store.set('wa:missedSince', lastHeard(store));
+    store.set('wa:missedSince', lastHeard(store) ?? store.get('wa:missedSince', null));
+    store.set('wa:lastConnected', '');
     store.db.exec('DELETE FROM wa_auth');
     store.set('wa:groups', []);
   }

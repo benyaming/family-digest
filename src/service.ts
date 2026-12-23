@@ -37,8 +37,9 @@ const silent = (error: unknown) => error instanceof ModelUnavailable || (error i
 export class FamilyService {
   /** Whether a change to what was just told may be about to be read. */
   analyzing = false;
-  /** Pending messages the model failed on: how often, and when to try again. */
-  private failed = new Map<string, { faults: number; retryAt: number }>();
+  /** Pending messages the model failed on: in which wording, how often, and when to try again. */
+  private failed = new Map<string, { revision: number; count: number; retryAt: number }>();
+  private faults(message: Message) { const known = this.failed.get(message.id); return known?.revision === message.revision ? known : undefined; }
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
@@ -194,36 +195,33 @@ export class FamilyService {
     }
     return { text: parts.join('\n'), messageCount: messages.length, from, to };
   }
-  /** What waits to be read, in the order it is read. */
-  private queue(now: number) {
+  /** What is still to be read, in the order it was said. What has become too old for that is settled. */
+  private waiting(now: number) {
     const pending = this.store.pending(this.chatIds);
-    // In the order it was said across all groups, so a cancellation finds its notice and an
-    // answer its question, however close together they were written. Only while an outage of
-    // hours is caught up with does what is said right now go first: it may be an emergency.
-    if (!pending.length || saidAt(pending[0]!) > now - 3600000) return pending;
-    const fresh = (m: Message) => saidAt(m) > now - 900000;
-    return [...pending.filter(fresh), ...pending.filter(m => !fresh(m))];
+    const stale = new Set(pending.filter(m => saidAt(m) < now - this.config.alertMaxAgeHours * 3600000).map(m => m.id));
+    if (stale.size) this.store.transaction(() => this.store.markAnalyzed([...stale]));
+    for (const id of stale) this.failed.delete(id);
+    return pending.filter(m => !stale.has(m.id));
   }
-  /** Reads what is pending, one message at a time, each against what the ones before it have told. */
   async analyzePending(at?: number) {
     if (this.analyzing) return;
     this.analyzing = true;
     // A pass that catches up with days may itself take an hour.
     const clock = () => at ?? Date.now();
     try {
-      const pending = this.store.pending(this.chatIds);
-      const stale = pending.filter(m => saidAt(m) < clock() - this.config.alertMaxAgeHours * 3600000);
-      this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
-      for (const m of stale) this.failed.delete(m.id);
-      // With nothing left to read, only asking tells whether it is over.
-      if (stale.length === pending.length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, clock());
-      const failures = new Map<string, unknown>(), held = new Set<string>(), tried = new Set<string>();
+      // With nothing left to read, only asking tells whether an outage is over.
+      if (!this.waiting(clock()).length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, clock());
+      const failures = new Map<string, unknown>(), held = new Set<string>(), skipped = new Set<string>();
+      const next = (now: number) => this.waiting(now).find(m => !held.has(m.chat_id) && !skipped.has(m.id) && now >= (this.faults(m)?.retryAt ?? 0));
+      // One message at a time, in the order they were said across all groups. Each is read
+      // against what the one before it has told, so a cancellation finds its notice and an
+      // answer its question, however close together they were written. What arrives or is
+      // corrected meanwhile takes its place in that order.
       for (;;) {
         const now = clock();
-        const message = this.queue(now).find(m => !tried.has(m.id) && !held.has(m.chat_id) && now >= (this.failed.get(m.id)?.retryAt ?? 0));
+        const message = next(now);
         const group = message && this.groups.find(g => g.id === message.chat_id);
         if (!message || !group) break;
-        tried.add(message.id);
         try {
           // Include a small recent conversation window so replies/corrections have context.
           // Of two messages in one second only the one already read is earlier.
@@ -242,6 +240,9 @@ export class FamilyService {
             if (!this.chatIds.includes(group.id)) throw new StaleMessage();
             analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context));
           }
+          // A history sync delivers the newest messages first: what was said before this one, and
+          // has only now arrived, is read before it.
+          if (next(now)?.id !== message.id) throw new StaleMessage();
           this.store.transaction(() => {
             // Selection and alert permission are read here, not captured before the model
             // ran: a group unfollowed or muted while it was running must not be published.
@@ -266,24 +267,21 @@ export class FamilyService {
           failures.delete(message.id);
           this.modelAnswered();
         } catch (error) {
-          // What follows in its chat waits for it, or a correction would be read before what
-          // it corrects. A message that lost its race is not a failure worth reporting: its
-          // corrected text will be analysed on the next pass.
-          held.add(group.id);
+          // It lost a race with an edit or an earlier message, and is read anew where it belongs.
           if (error instanceof StaleMessage) continue;
           failures.set(message.id, error);
           // Nobody is read ahead of it while the model is away, so when it comes back everything
           // is still read in order.
           if (await this.modelAway(error, clock())) break;
-          // One the model can never read must not silence its chat, so the wait ends after three
-          // failures. From then on it is tried ever more rarely, up to once an hour: each try is
-          // paid for.
-          const faults = (this.failed.get(message.id)?.faults ?? 0) + 1, waited = faults >= 3;
-          this.failed.set(message.id, { faults, retryAt: waited ? clock() + Math.min(3600, this.config.alertPollSeconds * 2 ** (faults - 3)) * 1000 : 0 });
-          // A model that gave no answer and is there now may have come back this very moment:
-          // it is asked again before anyone else is read.
-          if (!waited && silent(error)) tried.delete(message.id);
-          if (waited || silent(error)) held.delete(group.id);
+          const count = (this.faults(message)?.count ?? 0) + 1, waited = count >= 3;
+          // What follows in its chat waits for it, or a correction would be read before what it
+          // corrects. One the model can never read must not silence its chat, so the wait ends
+          // after three failures. From then on it is tried ever more rarely, up to once an hour:
+          // each try is paid for. A model that was away and is there now has only just come
+          // back, and is asked again at once.
+          if (waited) skipped.add(message.id);
+          else if (!(error instanceof ModelUnavailable)) held.add(group.id);
+          this.failed.set(message.id, { revision: message.revision, count, retryAt: waited ? clock() + Math.min(3600, this.config.alertPollSeconds * 2 ** (count - 3)) * 1000 : 0 });
         }
       }
       if (failures.size) throw new AggregateError(failures.values(), 'One or more group analyses failed');

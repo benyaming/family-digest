@@ -154,23 +154,46 @@ test('after an outage everything is read in order, whenever the model comes back
     assert.deepEqual(read, ['a', 'b', 'c', 'd'], String(returns)); store.close();
   }
 });
-test('while days are caught up with, what is said now is read first', async () => {
+test('a message is not settled before an earlier one that arrives while it is being read', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => {
     read.push(messages[0]!.external_id);
-    // Both arrive while the backlog is being read.
-    if (read.length === 2) service.ingest([fixture('now', { timestamp: now - minute }), fixture('late', { timestamp: now - 20 * hour })]);
+    if (read.length === 1) service.ingest([fixture('original', { timestamp: now - hour })]);
+    return analysis(messages);
+  } });
+  service.ingest([fixture('correction', { timestamp: now - minute })]);
+  await service.analyzePending(now);
+  assert.deepEqual(read, ['correction', 'original', 'correction']);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 2); store.close();
+});
+test('a message that keeps timing out is tried once in a pass, and the rest is read past it', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => {
+    const id = messages[0]!.external_id; read.push(id);
+    // Three requests of ninety seconds each, against three seconds for the others.
+    t.mock.timers.tick(id === 'slow' ? 270000 : 3000);
+    if (id === 'slow') throw new DOMException('timed out', 'TimeoutError');
     return { overview: '', memories: [], findings: [] };
   } });
-  service.ingest([1, 2, 3, 4].map(i => fixture(`old${i}`, { timestamp: now - (30 - i) * hour })));
-  await service.analyzePending(now);
-  assert.deepEqual(read, ['old1', 'old2', 'now', 'old3', 'old4', 'late']); store.close();
+  service.ingest([fixture('slow', { timestamp: now - day }), ...Array.from({ length: 140 }, (_, i) => fixture(`m${i}`, { timestamp: now - 20 * hour + i * minute }))]);
+  for (let pass = 0; pass < 3; pass++) await assert.rejects(service.analyzePending());
+  assert.equal(read.filter(id => id === 'slow').length, 3); assert.equal(read.length, 143);
+  assert.ok(Date.now() - now < 21 * minute); store.close();
 });
-test('a queue of the last minutes is read in the order it was said', async () => {
+test('what arrives or is corrected while the queue is read takes its place in the order', async () => {
   const read: string[] = [];
-  const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
-  service.ingest([fixture('a', { timestamp: now - 40 * minute }), fixture('b', { timestamp: now - 20 * minute }), fixture('c', { timestamp: now - minute })]);
-  await service.analyzePending(now); assert.deepEqual(read, ['a', 'b', 'c']); store.close();
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(messages[0]!.text);
+    if (read.length === 2) service.ingest([fixture('new', { text: 'new', timestamp: now - minute }), fixture('late', { text: 'late', timestamp: now - 20 * hour })]);
+    // One already read, and the one being read.
+    if (read.length === 3) for (const id of ['1', '3']) store.db.prepare("UPDATE messages SET text=text||' corrected',analyzed=0,edited_at=?,revision=revision+1 WHERE external_id=?").run(now - hour, id);
+    return { overview: '', memories: [], findings: [] };
+  } });
+  service.ingest(['1', '2', '3', '4'].map((id, i) => fixture(id, { text: id, timestamp: now - (30 - i) * hour })));
+  await service.analyzePending(now);
+  assert.deepEqual(read, ['1', '2', '3', '4', 'late', '1 corrected', '3 corrected', 'new']);
+  assert.equal(store.stats().pendingAnalysis, 0); store.close();
 });
 test('a model that fails late in a long pass has been away since then, not since the pass began', async t => {
   t.mock.timers.enable({ apis: ['Date'], now });
@@ -191,6 +214,33 @@ test('a device the parents unlinked and link again weeks later is not an outage'
   // From here on it is an ordinary connection again.
   whatsapp(service, 'reconnecting'); watchOutages(service, now + 20 * day + 3 * hour, awake);
   assert.equal(texts(service).length, 1); store.close();
+});
+test('a new link that is lost within its first moments is reported from then on', () => {
+  const { service, store } = setup(), link = new WhatsApp(service) as any;
+  whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
+  sqliteAuth(store); link.forgetSession();
+  const opened = now + 5 * day;
+  whatsapp(service, 'connected', opened); watchOutages(service, opened + minute, awake);
+  whatsapp(service, 'reconnecting'); watchOutages(service, opened + 2.9 * hour, awake);
+  assert.deepEqual(texts(service), []);
+  watchOutages(service, opened + 3 * hour, awake);
+  assert.match(texts(service)[0]!, /не на связи с 12 сентября в 15:00/);
+  // Also when WhatsApp itself had dropped the link before, and then one word that it is over.
+  sent(service); whatsapp(service, 'connected', opened + 4 * hour); watchOutages(service, opened + 5 * hour, awake);
+  whatsapp(service, 'needs_attention:401'); watchOutages(service, opened + 5 * hour + minute, awake); sent(service); link.forgetSession();
+  whatsapp(service, 'connecting'); watchOutages(service, opened + 9 * hour, awake);
+  whatsapp(service, 'connected', opened + 9 * hour); watchOutages(service, opened + 9 * hour + minute, awake);
+  whatsapp(service, 'reconnecting'); for (const at of [11, 12, 13]) watchOutages(service, opened + at * hour, awake); sent(service);
+  whatsapp(service, 'connected', opened + 14 * hour); watchOutages(service, opened + 15 * hour, awake);
+  assert.deepEqual(texts(service).map(t => t.split(' ').slice(0, 3).join(' ')), ['⚠️ WhatsApp не', '✅ WhatsApp снова', '⚠️ WhatsApp отключил', '⚠️ WhatsApp не', '✅ WhatsApp снова']);
+  store.close();
+});
+test('what was missed counts from when the last working link was heard', () => {
+  const { service, store } = setup(), link = new WhatsApp(service) as any;
+  whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
+  sqliteAuth(store); link.forgetSession(); whatsapp(service, 'connected', now + day); watchOutages(service, now + day + minute, awake);
+  // Nothing said since then has been delivered over the link that lived for a minute.
+  link.forgetSession(); assert.equal(store.get('wa:missedSince', null), now); store.close();
 });
 test('a queue that emptied by age ends the outage only when the model answers', async () => {
   let down = true;
