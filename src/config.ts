@@ -15,6 +15,8 @@ export const configSchema = z.object({
   groups: z.array(groupSchema).default([]),
   digests: z.array(z.object({ name: z.string().regex(/^[a-z0-9_-]+$/), cron: z.string() }))
     .default([{ name: 'evening', cron: '0 20 * * *' }]),
+  /** No digests on Shabbat and Yom Tov and on the days before them; the next one covers those days too. */
+  skipRestDays: z.boolean().default(true),
   initialDigestHours: z.number().min(1).max(720).default(24),
   alertPollSeconds: z.number().min(10).max(3600).default(60),
   alertMaxAgeHours: z.number().min(1).max(720).default(336),
