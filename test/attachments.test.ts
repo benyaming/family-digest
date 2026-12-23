@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import { getMediaKeys, proto } from '@whiskeysockets/baileys';
 import { AttachmentReader, AttachmentRefused, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
@@ -534,18 +535,51 @@ test('an attachment is put off before it is touched, in case it brings the servi
   post(env, 'a'); await env.tick();
   assert.deepEqual(during, [1, now + minute]); env.store.close();
 });
-test('a bad answer is tried three times, a late one eight', async () => {
-  for (const [error, tries] of [[new Error('bad'), 3], [Object.assign(new Error('late'), { name: 'TimeoutError' }), 8]] as const) {
-    const env = reading(setup(), fail(error));
-    post(env, 'a');
-    for (let i = 0; i < tries; i++) {
-      assert.equal(state(env, 'a'), 'waiting', `${error.name} ${i}`);
-      await env.tick(now + i * 2 * hour);
+const late = Object.assign(new Error('late'), { name: 'TimeoutError' });
+test('a failure speaks against an attachment only when the model has answered since the last one', async () => {
+  for (const [error, status, givenUp] of [
+    [new Error('quotes what the picture says'), 'Attachment model gives answers that cannot be used', true],
+    [late, 'Attachment model does not answer in time', true],
+    [new ModelUnavailable('Attachment model is unreachable'), 'Attachment model is unreachable', false],
+  ] as const) {
+    let broken = true;
+    const env = reading(setup(), source => { if (broken || source === 'a') throw error; return words; });
+    const error_ = () => env.store.get('attachments:image:error', null);
+    const run = async (hours: number) => { for (let i = 0; i < hours * 12; i++) await env.tick(env.clock.at + 5 * minute); };
+    post(env, 'a'); post(env, 'b');
+    await run(24);
+    assert.deepEqual([state(env, 'a'), state(env, 'b'), error_()], ['waiting', 'waiting', status]);
+    broken = false;
+    for (const [i, expected] of ['waiting', 'waiting', givenUp ? 'failed' : 'waiting'].entries()) {
+      post(env, `more${i}`, {}, env.clock.at); await run(3);
+      assert.deepEqual([state(env, 'b'), state(env, `more${i}`)], ['read', 'read']);
+      if (i < 2 || !givenUp) assert.equal(state(env, 'a'), expected, `${error.message} ${i}`);
     }
-    assert.equal(env.asked.length, tries);
-    assert.equal(state(env, 'a'), 'failed');
+    post(env, 'last', {}, env.clock.at); await run(3);
+    assert.equal(state(env, 'a'), givenUp ? 'failed' : 'waiting', error.message);
+    assert.ok(!env.warnings.some(w => w.includes('quotes')));
     env.store.close();
   }
+});
+test('an answer from before an outage says nothing about what fails after it', async () => {
+  let error: Error = late;
+  const env = reading(setup(), source => { if (source === 'a') throw error; return words; });
+  const next = async (name?: string) => { if (name) post(env, name, {}, env.clock.at); await env.tick(env.clock.at + 2 * hour); await env.tick(env.clock.at + 2 * hour); };
+  post(env, 'a'); await env.tick();
+  // Each success is followed by one failure that counts, and by one that does not.
+  await next('b'); await next('c');
+  error = new ModelUnavailable('Attachment model returned HTTP 503'); await next('d');
+  error = new Error('bad'); await next();
+  assert.equal(state(env, 'a'), 'waiting');
+  await next('e');
+  assert.equal(state(env, 'a'), 'failed'); env.store.close();
+});
+test('a connection lost halfway through an answer is not the fault of the attachment', async () => {
+  const server = createServer((_request, response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{"choices":', () => response.destroy()); });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const model = new PictureModel({ visionBaseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, visionModel: 'sees', visionApiKey: '' });
+  try { await assert.rejects(model.read(png(10, 10)), (e: Error) => e.constructor === ModelUnavailable); }
+  finally { server.close(); }
 });
 test('a download that fails on the network is retried without limit and holds nothing back', async () => {
   const env = reading(setup(), undefined, source => { if (source === 'a') throw new TypeError('fetch failed'); return Buffer.from('file'); });
@@ -555,15 +589,6 @@ test('a download that fails on the network is retried without limit and holds no
   for (let i = 1; i <= 20; i++) await env.tick(now + i * 2 * hour);
   assert.equal(attachment(env.store, 'a')!.attempts, 21);
   assert.equal(state(env, 'a'), 'waiting'); env.store.close();
-});
-test('trouble with the network does not use up the tries of the model', async () => {
-  let down = true;
-  const env = reading(setup(), fail(new Error('bad')), () => { if (down) throw new TypeError('fetch failed'); return Buffer.from('file'); });
-  post(env, 'a');
-  for (let i = 0; i < 5; i++) await env.tick(now + i * 2 * hour);
-  down = false;
-  for (const expected of ['waiting', 'waiting', 'failed']) { await env.tick(env.clock.at + 2 * hour); assert.equal(state(env, 'a'), expected); }
-  env.store.close();
 });
 test('an attachment that can never be had fails at once', async () => {
   for (const [name, fetched] of [

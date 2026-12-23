@@ -24,17 +24,19 @@ export class AttachmentRefused extends Error {}
 class RequestRefused extends ModelUnavailable {}
 /** Asks a model about one file. Its address and key are its own: pictures and voices of children go nowhere by default. */
 async function ask(request: typeof fetch, url: string, key: string, body: string | FormData) {
+  const unreachable = (e: unknown) => new ModelUnavailable('Attachment model is unreachable', { cause: e });
   const response = await request(url, {
     method: 'POST', signal: AbortSignal.timeout(180000), body,
     // A form names its own type, with the boundary it was made with.
     headers: { ...(typeof body === 'string' ? { 'content-type': 'application/json' } : {}), ...(key ? { authorization: `Bearer ${key}` } : {}) },
-  }).catch(e => { throw e?.name === 'TimeoutError' ? e : new ModelUnavailable('Attachment model is unreachable', { cause: e }); });
+  }).catch(e => { throw e?.name === 'TimeoutError' ? e : unreachable(e); });
   if (!response.ok) {
     await discard(response);
     const reason = `Attachment model returned HTTP ${response.status}`;
     throw new ([400, 413, 422].includes(response.status) ? RequestRefused : ModelUnavailable)(reason);
   }
-  return JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES)) as unknown;
+  // A connection lost halfway through the answer is a TypeError, as one that was never made is.
+  return JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES).catch(e => { throw e instanceof TypeError ? unreachable(e) : e; })) as unknown;
 }
 /** Tells what an attachment says: '' when it has no words, and nothing when they cannot be made out. */
 export interface AttachmentModel { read(file: Buffer): Promise<string | undefined> }
@@ -169,11 +171,9 @@ export class AttachmentReader {
   private stopped = false;
   /** While the model is away, when to ask again, and how often it was asked in vain. */
   private pause = { until: 0, count: 0 };
-  /** How often the model failed on an attachment, apart from how often the attachment could not be fetched. */
-  private faults = new Map<string, number>();
-  /** How often the model has answered, and how often it had when it last refused an attachment. */
+  /** How often the model has answered, and for each attachment how often it had when it last failed on it, and the failures that count. */
   private answers = 0;
-  private refused = new Map<string, number>();
+  private faults = new Map<string, { answers: number; count: number }>();
   private told: string | null = null;
   constructor(private service: FamilyService, readonly kind: 'image' | 'audio', private model: AttachmentModel, private log?: Pick<Logger, 'warn'>, private download = downloadAttachment) {}
   stop() { this.stopped = true; }
@@ -197,10 +197,9 @@ export class AttachmentReader {
   private async read({ id, chatId, source, attempts }: { id: string; chatId: string; source: string; attempts: number }, clock: () => number) {
     const { store } = this.service;
     const later = (most = 60) => store.retryAttachment(id, attempts + 1, clock() + Math.min(most, 2 ** attempts) * MINUTE);
-    const forget = () => { this.faults.delete(id); this.refused.delete(id); };
-    const end = (state: 'read' | 'wordless', text = '') => { forget(); store.finishAttachment(id, state, text, clock()); };
+    const end = (state: 'read' | 'wordless', text = '') => { this.faults.delete(id); store.finishAttachment(id, state, text, clock()); };
     const giveUp = (e: unknown) => {
-      forget();
+      this.faults.delete(id);
       store.finishAttachment(id, 'failed', '', clock());
       // Only our own words: another error may quote what the attachment says.
       this.log?.warn({ kind: this.kind, reason: e instanceof AttachmentRefused ? e.message : (e as Error)?.name }, 'An attachment was given up');
@@ -223,22 +222,19 @@ export class AttachmentReader {
       if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
       if (e instanceof AttachmentRefused) return giveUp(e);
-      // A wrong setting has every request refused, so a refusal speaks against an attachment only
-      // when the model has answered since it last refused the same one.
-      const own = e instanceof RequestRefused && this.answers > (this.refused.get(id) ?? this.answers);
-      if (e instanceof RequestRefused) this.refused.set(id, this.answers);
-      if (e instanceof ModelUnavailable && !own) {
-        // The next one asked about is another, in case only this one brings the model down. It is
-        // not put off for as long as a bad one: the model may be back at any moment.
-        this.trouble(e.message);
-        this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
-        return later(15);
-      }
-      const count = (this.faults.get(id) ?? 0) + 1;
-      // No answer in time is more often a busy server than a hard file, so it is given two hours.
-      if (count >= ((e as Error)?.name === 'TimeoutError' ? 8 : 3)) return giveUp(e);
-      this.faults.set(id, count);
-      later();
+      // A model that is wrongly set up, or hangs, fails on everything. So a failure speaks against
+      // an attachment only when the model has answered since it last failed on the same one, and
+      // a model that cannot be reached at all never does.
+      const away = e instanceof ModelUnavailable && !(e instanceof RequestRefused);
+      const { answers, count } = this.faults.get(id) ?? { answers: this.answers, count: 0 }, own = !away && this.answers > answers;
+      this.faults.set(id, { answers: this.answers, count: count + +own });
+      if (own) { if (count === 2) giveUp(e); else later(); return; }
+      // Only our own words here too. The next one asked about is another, in case only this one
+      // brings the model down. It is not put off for as long as a bad one: the model may be back
+      // at any moment.
+      this.trouble(e instanceof ModelUnavailable ? e.message : (e as Error)?.name === 'TimeoutError' ? 'Attachment model does not answer in time' : 'Attachment model gives answers that cannot be used');
+      this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
+      later(15);
     }
   }
 }
