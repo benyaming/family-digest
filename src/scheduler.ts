@@ -5,7 +5,15 @@ export function nextRun(cron: string, timezone: string, after: number) {
 }
 export class Scheduler {
   private running = false;
-  constructor(private service: FamilyService) {}
+  constructor(private service: FamilyService) {
+    // Written by a version that went by the time a message was said. Whatever arrives from here
+    // on, when WhatsApp connects, is new to the next digest.
+    const { config, store } = service;
+    for (const { name } of config.digests) {
+      const state = store.get<object | null>(`schedule:${name}`, null);
+      if (state && !('seen' in state)) store.set(`schedule:${name}`, { ...state, seen: store.lastArrived() });
+    }
+  }
   async tick(now = Date.now()) {
     if (this.running || !this.service.recipients.length) return;
     this.running = true;
@@ -14,19 +22,28 @@ export class Scheduler {
       for (const schedule of config.digests) {
         const key = `schedule:${schedule.name}`;
         const signature = `${schedule.cron}:${config.timezone}`;
-        let state = store.get(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
+        let state = store.get<{ signature: string; next: number; from: number; seen?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
         if (state.signature !== signature) state = { ...state, signature, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
         store.set(key, state);
         if (now < state.next || now < state.retryAt) continue;
         const from = state.from || now - config.initialDigestHours * 3600000;
+        // WhatsApp may deliver a message days after it was said. What arrives after this digest
+        // belongs to the next one, whenever it was said.
+        const seen = store.lastArrived(), next = nextRun(schedule.cron, config.timezone, now);
         try {
-          const summary = await this.service.summarize(from, now);
+          const summary = await this.service.summarize(from, now, undefined, state.seen);
           store.transaction(() => {
             if (summary.messageCount) for (const recipient of this.service.recipients) store.enqueue(`digest:${schedule.name}:${state.next}`, recipient, summary.text, true, false, now);
-            store.set(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: now, retryAt: 0, attempts: 0 });
+            store.set(key, { signature, next, from: now, seen, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, null);
           });
-        } catch {
+        } catch (error) {
+          if (await this.service.modelAway(error, now)) {
+            // The model is at fault and not the period, so it is not given up.
+            store.set(key, { ...state, from, retryAt: now + 900000 });
+            store.set(`${key}:error`, 'The model is unavailable; the digest waits for it.');
+            continue;
+          }
           const attempts = (state.attempts || 0) + 1;
           if (attempts < config.maxDigestAttempts) {
             store.set(key, { ...state, from, retryAt: now + 300000, attempts });
@@ -39,7 +56,7 @@ export class Scheduler {
           const at = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
           const notice = `⚠️ Сводка «${schedule.name}» не сформирована за период ${at(from)} — ${at(now)} (попыток: ${attempts}). Период пропущен, следующая сводка выйдет по расписанию. Сообщения сохранены: запросите их командой /summary за нужный период.`;
           store.transaction(() => {
-            store.set(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: now, retryAt: 0, attempts: 0 });
+            store.set(key, { signature, next, from: now, seen, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, `Digest failed ${attempts} time(s); the period was skipped to keep later digests running. Check model configuration and message limits.`);
             for (const recipient of this.service.recipients) store.enqueue(`digest-skipped:${schedule.name}:${state.next}`, recipient, notice, false, false, now);
           });

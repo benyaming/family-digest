@@ -1,8 +1,15 @@
 # Deployment against a published image: no build context, no source, no config file.
-# Everything private lives in .env and the named volume, never in the image.
+# Everything private lives in .env (see .env.prod.example) and ./data, never in the image.
+#
+# scripts/deploy.sh puts this file on the host as compose.yaml and replaces the image line
+# with the digest of the deployed commit. ./data must belong to uid 1000.
+name: family-brief
+
 services:
   family-brief:
-    image: ${FAMILY_BRIEF_IMAGE:-ghcr.io/benyaming/family-digest:latest}
+    # The deploy substitutes a digest here; keep the line exactly as it is.
+    image: ghcr.io/benyaming/family-digest:latest
+    user: "1000:1000"
     init: true
     restart: unless-stopped
     env_file: .env
@@ -13,14 +20,13 @@ services:
       # CONFIG_PATH is deliberately unset: children and groups are configured from Telegram.
       API_BASE_URL: http://127.0.0.1:8080
     ports:
-      - "127.0.0.1:8080:8080"
+      # HOST_PORT, not PORT: PORT above is the port inside the container.
+      - "${BIND_ADDR:-127.0.0.1}:${HOST_PORT:-8080}:8080"
     volumes:
-      - family-data:/app/data
+      - ./data:/app/data
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     stop_grace_period: 30s
-volumes:
-  family-data:

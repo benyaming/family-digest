@@ -512,6 +512,8 @@ export class Telegram {
         const chatId = String(row.chat_id);
         if (blocked.has(chatId)) continue;
         if (!row.urgent && isQuiet(this.service.config, now)) { continue; }
+        // The next message to be read may change it or call it off, and then one notice is enough.
+        if (!row.urgent && row.event_id && this.service.analyzing) continue;
         if (!this.env.telegramChats.includes(chatId) && !this.env.telegramUsers.includes(chatId)) {
           // Stop delivery to recipients removed from configuration, retain the record for inspection.
           db.prepare('UPDATE outbox SET next_at=?,last_error=? WHERE id=?').run(now + 3600000, 'Recipient not allowed', String(row.id)); continue;

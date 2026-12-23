@@ -17,7 +17,7 @@ export const configSchema = z.object({
     .default([{ name: 'evening', cron: '0 20 * * *' }]),
   initialDigestHours: z.number().min(1).max(720).default(24),
   alertPollSeconds: z.number().min(10).max(3600).default(60),
-  alertMaxAgeHours: z.number().min(1).max(168).default(24),
+  alertMaxAgeHours: z.number().min(1).max(720).default(336),
   alertMinConfidence: z.number().min(0).max(1).default(0.85),
   alertRules: z.string().default('Alert on cancellations, changed pickup/location/time, safety notices, and explicit parent action or payment deadlines within 48 hours. Routine homework, thanks, debates and distant events belong in digests.'),
   quietHours: z.object({ start: z.number().int().min(0).max(23), end: z.number().int().min(0).max(23) })

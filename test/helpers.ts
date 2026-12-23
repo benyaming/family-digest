@@ -1,7 +1,7 @@
 import { Store } from '../src/db.js';
 import { validateConfig } from '../src/config.js';
 import { FamilyService } from '../src/service.js';
-import type { Analysis, Model, Message } from '../src/types.js';
+import { ModelUnavailable, type Analysis, type Model, type Message } from '../src/types.js';
 
 export const now = Date.parse('2026-09-07T12:00:00Z');
 export const group = 'kids@g.us';
@@ -17,6 +17,11 @@ export function recognise(result: Analysis, context: unknown): Analysis {
   for (const finding of result.findings) finding.event = known.find(e => e.told.some(t => t.title === finding.title))?.id ?? null;
   return result;
 }
+/** A model that answers nobody while `down()` holds. */
+export const reachable = (down: () => boolean, model: Partial<Model> = {}): Partial<Model> => {
+  const guard = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => async (...args: A) => { if (down()) throw new ModelUnavailable('down'); return call(...args); };
+  return { ...model, analyze: guard(model.analyze ?? (async () => ({ overview: '', memories: [], findings: [] }))), searchTerms: guard(async () => []) };
+};
 export const digest: Model['digest'] = async notes => ({
   actions: notes.flatMap(n => n.findings.map(f => ({ who: null, text: `${f.title}: ${f.detail}` }))),
   groups: notes.map((n, i) => ({ group: i + 1, summary: n.overviews.join(' ') })),

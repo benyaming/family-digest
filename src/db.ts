@@ -132,16 +132,19 @@ export class Store {
       (id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed) VALUES(?,?,?,?,?,?,?,?,?)`)
       .run(id, m.chatId, m.externalId, m.sender, m.timestamp, m.text, m.kind || 'text', +!!m.historical, +!!m.historical).changes;
   }
-  messages(from: number, to: number, chats: string[], limit = 20001): Message[] {
+  /** What was said in a period, and, with `after`, what was said before it but arrived later than that row. */
+  messages(from: number, to: number, chats: string[], limit = 20001, after = Number.MAX_SAFE_INTEGER): Message[] {
     if (!chats.length) return [];
-    return this.db.prepare(`SELECT * FROM messages WHERE timestamp>=? AND timestamp<? AND chat_id IN (${chats.map(() => '?')}) ORDER BY timestamp,rowid LIMIT ?`)
-      .all(from, to, ...chats, limit) as unknown as Message[];
+    return this.db.prepare(`SELECT * FROM messages WHERE timestamp<? AND (timestamp>=? OR (rowid>? AND historical=0)) AND chat_id IN (${chats.map(() => '?')}) ORDER BY timestamp,rowid LIMIT ?`)
+      .all(to, from, after, ...chats, limit) as unknown as Message[];
   }
-  pending(chats: string[], limit = 300): Message[] {
+  lastArrived() { return Number(this.db.prepare('SELECT coalesce(max(rowid),0) n FROM messages').get()!.n); }
+  pending(chats: string[], limit = 2000): Message[] {
     if (!chats.length) return [];
     // Chosen by taking turns between chats. A chat whose messages keep failing analysis holds
     // its backlog at the front of the queue, and a global oldest-first window would let it
-    // starve newer messages in every other chat until that backlog ages out. Returned in the
+    // starve newer messages in every other chat until that backlog ages out. The limit is more
+    // than two weeks of messages, so what an outage held back is read in one go. Returned in the
     // order they were said; of two messages in one second, the first to arrive was said first.
     return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
         SELECT *, rowid arrived, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
@@ -225,6 +228,10 @@ export class Store {
       this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode,event_id) VALUES(?,?,?,?,?,?,?,?)`)
         .run(hash(`${key}\0${chatId}\0${part}`), chatId, piece, +silent, +urgent, now, parseMode ?? null, eventId ?? null);
     }
+  }
+  /** Takes back a one-part message that has not been sent yet. */
+  cancel(key: string, chatId: string) {
+    return !!this.db.prepare('DELETE FROM outbox WHERE id=? AND sent_at IS NULL').run(hash(`${key}\0${chatId}\0${0}`)).changes;
   }
   // A QR is useless as text in a chat, so pairing images ride the same retrying outbox.
   enqueuePhoto(key: string, chatId: string, photo: string, caption: string, now = Date.now()) {

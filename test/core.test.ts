@@ -11,7 +11,7 @@ import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
 import { DEFAULT_CONNECTION_CONFIG } from '@whiskeysockets/baileys';
 import { extractText, sqliteAuth, readOnlySocket, WhatsAppWriteBlocked, WhatsApp } from '../src/whatsapp.js';
-import { setup, fixture, now, group, analysis, recognise } from './helpers.js';
+import { setup, fixture, now, group, analysis, recognise, reachable } from './helpers.js';
 
 test('only selected groups are stored; retries are idempotent and imports never become live', () => {
   const { service, store } = setup();
@@ -28,7 +28,7 @@ test('a stuck backlog in one chat cannot starve newer messages in another chat',
   // One chat fails analysis and keeps more than a full window of messages queued.
   service.ingest(Array.from({ length: 400 }, (_, i) => fixture(`stuck${i}`, { timestamp: now - 3600000 + i })));
   service.ingest([fixture('fresh', { chatId: other, timestamp: now - 1000 })]);
-  const pending = store.pending([group, other]);
+  const pending = store.pending([group, other], 300);
   assert.equal(pending.length, 300);
   assert.equal(pending.filter(m => m.chat_id === other).length, 1);
   // The failing chat keeps its backlog; the other chat is still analysed and alerts both parents.
@@ -118,7 +118,7 @@ test('Russian questions retrieve Hebrew originals and retain source metadata', a
 });
 test('live analysis alerts both parents once; backfill, stale messages and duplicate events do not flood', async () => {
   const { service, store } = setup({ analyze: async (messages, context) => recognise(analysis(messages), context) });
-  service.ingest([fixture('live'), fixture('history', { historical: true }), fixture('stale', { timestamp: now - 2 * 86400000 })]);
+  service.ingest([fixture('live'), fixture('history', { historical: true }), fixture('stale', { timestamp: now - 15 * 86400000 })]);
   await service.analyzePending(now); assert.equal(store.stats().pendingDelivery, 2);
   service.ingest([fixture('forward')]); await service.analyzePending(now);
   assert.equal(store.stats().pendingDelivery, 2); assert.equal(store.stats().pendingAnalysis, 0); store.close();
@@ -652,28 +652,21 @@ test('a message that fails partway publishes nothing, and its retry publishes on
   store.close();
 });
 test('a message edited while the model is running abandons that analysis rather than publishing it', async () => {
-  let release: (() => void) | undefined;
-  const held = new Promise<void>(resolve => { release = resolve; });
+  // The teacher corrects the amount while the model is still reading the old text.
+  const read: string[] = [], corrected = 'מחר טיול, להביא 100 ש"ח';
   const { service, store } = setup({ analyze: async messages => {
-    await held;
-    return analysis(messages);
+    read.push(messages[0]!.text);
+    if (read.length === 1) store.db.prepare('UPDATE messages SET text=?,analyzed=0,revision=revision+1 WHERE external_id=?').run(corrected, 'notice');
+    const found = analysis(messages); found.findings[0]!.detail = messages[0]!.text; return found;
   } });
   service.ingest([fixture('notice')]);
-  const running = service.analyzePending(now);
-  // The teacher corrects the amount while the model is still reading the old text.
-  await new Promise(resolve => setTimeout(resolve, 20));
-  store.db.prepare('UPDATE messages SET text=?,analyzed=0,revision=revision+1 WHERE external_id=?')
-    .run('מחר טיול, להביא 100 ש"ח', 'notice');
-  release!();
-  await running;
-  assert.equal(store.stats().pendingDelivery, 0, 'nothing is published about text that has changed');
-  assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 0, 'and nothing is recorded');
-  assert.equal(store.stats().pendingAnalysis, 1, 'the corrected text is left to be analysed');
-  assert.equal((store.db.prepare('SELECT revision FROM messages WHERE external_id=?').get('notice') as any).revision, 2);
-
-  // The next pass sees the correction and alerts on it.
   await service.analyzePending(now);
-  assert.equal(store.stats().pendingDelivery, 2);
+  assert.equal(read.length, 2); assert.equal(read[1], corrected, 'the corrected text is read at once');
+  assert.equal(store.db.prepare('SELECT count(*) n FROM analyses').get()!.n, 1, 'and nothing is recorded about the other');
+  assert.equal(store.stats().pendingAnalysis, 0);
+  const sent = store.db.prepare('SELECT text FROM outbox').all().map(r => String(r.text));
+  assert.equal(sent.length, 2);
+  for (const body of sent) assert.ok(body.includes('100') && !body.includes(read[0]!), body);
   store.close();
 });
 test('an already completed message cannot be completed twice', () => {
@@ -1042,25 +1035,23 @@ test('what follows a message the model failed on waits for it, but not for ever 
   assert.equal(store.stats().pendingAnalysis, 0);
   // One that never succeeds lets the others through on its third pass.
   store.db.prepare('UPDATE messages SET analyzed=0').run(); broken = Infinity;
-  for (const expected of [['moved', 'other'], ['moved'], ['moved', 'back'], ['moved']]) {
-    await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), expected);
+  for (const [minute, expected] of [['moved', 'other'], ['moved'], ['moved', 'back'], ['moved']].entries()) {
+    await assert.rejects(service.analyzePending(now + minute * 60000)); assert.deepEqual(read.splice(0), expected);
   }
   store.close();
 });
-test('a short outage does not end the wait, and neither does an edit made while the model is reading', async () => {
+test('an outage of the model holds every chat, and neither does an edit made while it is reading let anyone ahead', async () => {
   const read: string[] = []; let edit = false, down = true;
-  const { service, store } = setup({ analyze: async messages => {
+  const { service, store } = setup(reachable(() => down, { analyze: async messages => {
     read.push(messages[0]!.external_id);
-    if (down) throw new ModelUnavailable('down');
     if (edit) { edit = false; editBy(service, 'trip', now - 45000, 'מחר טיול, להביא מים'); }
     return { overview: '', memories: [], findings: [] };
-  } });
-  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
-  for (let pass = 0; pass < 5; pass++) await assert.rejects(service.analyzePending(now));
-  assert.deepEqual(read.splice(0), Array(5).fill('trip'));
+  } }), twoChildren);
+  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 }), fixture('other', { chatId: second, timestamp: now - 30000 })]);
+  for (let pass = 0; pass < 500; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
+  assert.deepEqual(read, []);
   down = false; edit = true;
-  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip'], 'the text it read is no longer there');
-  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'off']);
+  await service.analyzePending(now); assert.deepEqual(read, ['trip', 'trip', 'off', 'other'], 'the text it read is no longer there');
   store.close();
 });
 test('messages of one second are read in the order they arrived, in one chat or in several', async () => {
@@ -1074,18 +1065,21 @@ test('messages of one second are read in the order they arrived, in one chat or 
   assert.deepEqual(store.pending(chats, 3).map(m => m.external_id), ['hello', 'm1', 'm2'], 'one from each chat first');
   store.close();
 });
-test('a message the server always refuses holds its chat for an hour, not for the day', async () => {
-  const read: string[] = [];
-  const { service, store } = setup({ analyze: async messages => {
-    read.push(messages[0]!.external_id);
-    if (messages[0]!.external_id === 'bad') throw new ModelUnavailable('HTTP 500');
-    return { overview: '', memories: [], findings: [] };
-  } });
-  service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
-  let passes = 0;
-  while (!read.includes('next')) { passes++; await assert.rejects(service.analyzePending(now)); }
-  assert.equal(passes, 60, 'one a minute');
-  store.close();
+test('a message a working server always fails on holds its chat for three tries', async () => {
+  // A model that was away is asked again at once, over anything else on the next pass.
+  for (const [error, passes] of [[new ModelUnavailable('HTTP 500'), 1], [new DOMException('timed out', 'TimeoutError'), 3], [new Error('HTTP 400'), 3]] as const) {
+    const read: string[] = [];
+    const { service, store } = setup({ analyze: async messages => {
+      read.push(messages[0]!.external_id);
+      if (messages[0]!.external_id === 'bad') throw error;
+      return { overview: '', memories: [], findings: [] };
+    } });
+    service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
+    for (let pass = 0; pass < passes; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
+    assert.deepEqual(read, ['bad', 'bad', 'bad', 'next'], error.message);
+    assert.equal(store.get('model:failingSince', null), null, 'and is not an outage');
+    store.close();
+  }
 });
 test('a group turned off takes its words out of what the model is shown, wherever they went', async () => {
   const seen = new Map<string, string>();
@@ -1173,7 +1167,7 @@ test('an old post edited today is read; one left as it was is not', async () => 
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
   service.ingest([fixture('trip'), fixture('old', { timestamp: now - 1000 })]);
-  store.db.prepare('UPDATE messages SET timestamp=?').run(now - 3 * 86400000);
+  store.db.prepare('UPDATE messages SET timestamp=?').run(now - 15 * 86400000);
   editBy(service, 'trip', now - 60000, 'הטיול מבוטל');
   await service.analyzePending(now);
   assert.deepEqual(read, ['trip']);
@@ -1385,6 +1379,20 @@ test('a post edited later is not context for what was said before the edit', asy
   service.ingest([fixture('last', { timestamp: now - 30000 })]);
   await service.analyzePending(now);
   assert.deepEqual(seen, [['reply'], ['other'], ['(reply)', 'post'], ['(reply)', '(post)', 'last']]);
+  store.close();
+});
+test('edits delivered while this machine\'s clock runs behind all apply, and one from a clock ahead is as old as its delivery', async t => {
+  const { service, store } = setup();
+  const stored = () => ({ ...store.db.prepare('SELECT text,edited_at FROM messages').get() });
+  t.mock.timers.enable({ apis: ['Date'], now });
+  service.ingest([fixture('a', { timestamp: now - 600000 })]);
+  editBy(service, 'a', now - 480000, 'ראשון');
+  // Back from a power cut, before the clock is synchronised.
+  t.mock.timers.setTime(now - 900000);
+  editBy(service, 'a', now - 300000, 'שני'); assert.deepEqual(stored(), { text: 'שני', edited_at: now - 300000 });
+  t.mock.timers.setTime(now);
+  editBy(service, 'a', now + 86400000, 'שלישי', now - 200000); assert.deepEqual(stored(), { text: 'שלישי', edited_at: now - 200000 });
+  editBy(service, 'a', now - 100000, 'רביעי'); assert.equal(stored().text, 'רביעי', 'which does not shut out the next one');
   store.close();
 });
 test('an edit from a clock running behind still applies, and is no older than its message', () => {
