@@ -199,13 +199,15 @@ export class Store {
    * days later has to name it, and so was understood, and told, when it was read.
    */
   saidAfter(messages: Message[], characters: number, pending = false): Message[] {
+    const first = messages.reduce((a, b) => saidAt(b) < saidAt(a) ? b : a);
     const own = new Set(messages.map(m => m.id)), times = messages.map(saidAt).sort((a, b) => a - b);
     const rows = (this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,substr(text,1,1999) text,kind,historical,analyzed,revision,edited_at FROM messages
-      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?) AND coalesce(edited_at,timestamp)>? ORDER BY coalesce(edited_at,timestamp),rowid`)
-      .all(messages[0]!.chat_id, +pending, DELETED, PHOTO, SILENCE, times[0]!) as unknown as Message[]).filter(m => !own.has(m.id));
+      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?) 
+        AND (coalesce(edited_at,timestamp)>? OR (coalesce(edited_at,timestamp)=? AND rowid>(SELECT rowid FROM messages WHERE id=?))) ORDER BY coalesce(edited_at,timestamp),rowid`)
+      .all(first.chat_id, +pending, DELETED, PHOTO, SILENCE, times[0]!, times[0]!, first.id) as unknown as Message[]).filter(m => !own.has(m.id));
     let under = 0, room = characters;
     const ranked = rows.map((row, i) => {
-      while (times.length && times[0]! < saidAt(row)) { times.shift(); under = 0; }
+      while (times.length && times[0]! <= saidAt(row)) { times.shift(); under = 0; }
       return { row, rank: Math.min(under++, rows.length - 1 - i) };
     }).sort((a, b) => a.rank - b.rank);
     const kept = new Set(ranked.filter(({ row }) => {

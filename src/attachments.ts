@@ -20,6 +20,8 @@ const transcriptSchema = z.object({ text: z.string().max(20000) });
 
 /** Trying again would end the same way. */
 export class AttachmentRefused extends Error {}
+/** The model would not take a request, whether for the file in it or for a setting that is in every one. */
+class RequestRefused extends ModelUnavailable {}
 /** Asks a model about one file. Its address and key are its own: pictures and voices of children go nowhere by default. */
 async function ask(request: typeof fetch, url: string, key: string, body: string | FormData) {
   const response = await request(url, {
@@ -29,13 +31,13 @@ async function ask(request: typeof fetch, url: string, key: string, body: string
   }).catch(e => { throw e?.name === 'TimeoutError' ? e : new ModelUnavailable('Attachment model is unreachable', { cause: e }); });
   if (!response.ok) {
     await discard(response);
-    // Only these are about the file itself; the rest would meet any request.
-    throw new ([400, 413, 422].includes(response.status) ? Error : ModelUnavailable)(`Attachment model returned HTTP ${response.status}`);
+    const reason = `Attachment model returned HTTP ${response.status}`;
+    throw new ([400, 413, 422].includes(response.status) ? RequestRefused : ModelUnavailable)(reason);
   }
   return JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES)) as unknown;
 }
-/** Tells what an attachment says; an empty answer means it has no words. */
-export interface AttachmentModel { read(file: Buffer): Promise<string> }
+/** Tells what an attachment says: '' when it has no words, and nothing when they cannot be made out. */
+export interface AttachmentModel { read(file: Buffer): Promise<string | undefined> }
 
 export class PictureModel implements AttachmentModel {
   constructor(private env: Pick<Env, 'visionBaseUrl' | 'visionApiKey' | 'visionModel'>, private request: typeof fetch = fetch) {}
@@ -50,7 +52,7 @@ export class PictureModel implements AttachmentModel {
     const choice = body.choices?.[0];
     if (!choice?.message?.content || choice.finish_reason === 'length') throw new Error('Picture model returned empty or truncated output');
     const { kind, text } = replySchema.parse(JSON.parse(choice.message.content.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')));
-    if (kind === 'unreadable') throw new AttachmentRefused('The picture cannot be made out');
+    if (kind === 'unreadable') return;
     return kind === 'text' ? text.trim() : '';
   }
 }
@@ -169,6 +171,10 @@ export class AttachmentReader {
   private pause = { until: 0, count: 0 };
   /** How often the model failed on an attachment, apart from how often the attachment could not be fetched. */
   private faults = new Map<string, number>();
+  /** How often the model has answered, and how often it had when it last refused an attachment. */
+  private answers = 0;
+  private refused = new Map<string, number>();
+  private told: string | null = null;
   constructor(private service: FamilyService, readonly kind: 'image' | 'audio', private model: AttachmentModel, private log?: Pick<Logger, 'warn'>, private download = downloadAttachment) {}
   stop() { this.stopped = true; }
   async tick(clock: () => number = Date.now) {
@@ -182,14 +188,19 @@ export class AttachmentReader {
       }
     } finally { this.busy = false; }
   }
-  /** What /status says about the model. */
-  private trouble(error: string | null) { this.service.store.set(`attachments:${this.kind}:error`, error); }
+  /** What /status says about the model, and once the log. */
+  private trouble(error: string | null) {
+    if (error && error !== this.told) this.log?.warn({ kind: this.kind, reason: error }, 'The model for attachments does not answer; they wait');
+    this.told = error;
+    this.service.store.set(`attachments:${this.kind}:error`, error);
+  }
   private async read({ id, chatId, source, attempts }: { id: string; chatId: string; source: string; attempts: number }, clock: () => number) {
     const { store } = this.service;
     const later = (most = 60) => store.retryAttachment(id, attempts + 1, clock() + Math.min(most, 2 ** attempts) * MINUTE);
-    const end = (state: 'read' | 'wordless', text = '') => { this.faults.delete(id); store.finishAttachment(id, state, text, clock()); };
+    const forget = () => { this.faults.delete(id); this.refused.delete(id); };
+    const end = (state: 'read' | 'wordless', text = '') => { forget(); store.finishAttachment(id, state, text, clock()); };
     const giveUp = (e: unknown) => {
-      this.faults.delete(id);
+      forget();
       store.finishAttachment(id, 'failed', '', clock());
       // Only our own words: another error may quote what the attachment says.
       this.log?.warn({ kind: this.kind, reason: e instanceof AttachmentRefused ? e.message : (e as Error)?.name }, 'An attachment was given up');
@@ -206,14 +217,19 @@ export class AttachmentReader {
     try {
       const text = await this.model.read(file);
       this.pause = { until: 0, count: 0 };
+      this.answers++;
       this.trouble(null);
-      if (wanted()) end(text ? 'read' : 'wordless', text);
+      if (!wanted()) return;
+      if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
       if (e instanceof AttachmentRefused) return giveUp(e);
-      if (e instanceof ModelUnavailable) {
+      // A wrong setting has every request refused, so a refusal speaks against an attachment only
+      // when the model has answered since it last refused the same one.
+      const own = e instanceof RequestRefused && this.answers > (this.refused.get(id) ?? this.answers);
+      if (e instanceof RequestRefused) this.refused.set(id, this.answers);
+      if (e instanceof ModelUnavailable && !own) {
         // The next one asked about is another, in case only this one brings the model down. It is
         // not put off for as long as a bad one: the model may be back at any moment.
-        if (!this.pause.count) this.log?.warn({ kind: this.kind, reason: e.message }, 'The model for attachments is away; they wait');
         this.trouble(e.message);
         this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
         return later(15);

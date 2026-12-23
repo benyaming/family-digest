@@ -249,11 +249,11 @@ export class FamilyService {
         if (!message || !group) break;
         try {
           // Include a small recent conversation window so replies/corrections have context.
-          // Of two messages in one second only the one already read is earlier.
+          // Of two messages in one second the first to arrive is earlier, once it has been read.
           const start = saidAt(message);
-          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1))
+          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
-            .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
+            .all(group.id, message.id, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
           // A picture full of text is cut, for the words under it come first, and so is a long talk.
           const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
           // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.

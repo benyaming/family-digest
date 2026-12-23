@@ -197,7 +197,8 @@ test('what counts as said since', () => {
   const said = now - day;
   for (const [name, extra, after, expected, prepare] of [
     ['right after', {}, 1, true],
-    ['the same moment', {}, 0, false],
+    ['the same second', {}, 0, true],
+    ['the same second, but it came first', {}, 0, false, (env: Env) => env.store.db.prepare("UPDATE messages SET rowid=-1 WHERE external_id='x'").run()],
     ['hours later', {}, 20 * hour, true],
     ['before it', {}, -1, false],
     ['before it, and edited since', {}, -1, true, (env: Env) => { env.store.edit(group, 'x', 'Отменяется', now); env.store.markAnalyzed([String(row(env.store, 'x').id)]); }],
@@ -407,7 +408,7 @@ test('a voice notice replaced by a text before it was sent keeps its warning wit
 });
 
 /** A reader whose clock, downloads and answers the test sets. */
-function reading(env = setup(), answer: (source: string) => string | Promise<string> = () => words,
+function reading(env = setup(), answer: (source: string) => string | undefined | Promise<string> = () => words,
   fetched: (source: string) => Buffer | Promise<Buffer> = () => Buffer.from('file'), kind: 'image' | 'audio' = 'image') {
   const clock = { at: now }, asked: string[] = [], downloads: string[] = [], warnings: string[] = [];
   let current = '';
@@ -443,7 +444,8 @@ test('each answer ends the reading', async () => {
     for (const [name, answer, expected, text] of [
       ['words', () => words, 'read', read],
       ['no words', () => '', 'wordless', wordless],
-      ['cannot be read', fail(new AttachmentRefused('unreadable')), 'failed', unread],
+      ['cannot be read', fail(new AttachmentRefused('damaged')), 'failed', unread],
+      ['cannot be made out', () => undefined, 'failed', unread],
     ] as const) {
       const env = reading(setup(), answer, undefined, kind);
       post(env, 'a', { kind, text: unread }); await env.tick();
@@ -481,6 +483,36 @@ test('an attachment that always brings the model down does not hold the others b
   for (let i = 0; i <= 3; i++) await env.tick(now + i * minute);
   assert.deepEqual(['a', 'b', 'c'].map(id => state(env, id)), ['waiting', 'read', 'read']);
   env.store.close();
+});
+test('a request refused for its settings costs no attachment, one refused for its file does', async () => {
+  for (const status of [400, 413, 422]) {
+    let wrong = true, asked = 0;
+    const model = new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey: '' }, (async (_url: unknown, init: RequestInit) => {
+      asked++;
+      const url = JSON.parse(init.body as string).messages[1].content[0].image_url.url, bad = url.endsWith(png(9, 9).toString('base64'));
+      return wrong || bad ? new Response('', { status }) : Response.json({ choices: [{ message: { content: '{"kind":"text","text":"слова"}' }, finish_reason: 'stop' }] });
+    }) as typeof fetch);
+    const env = setup(), clock = { at: now }, error = () => env.store.get('attachments:image:error', null);
+    const reader = new AttachmentReader(env.service, 'image', model, undefined, async source => source === 'bad' ? png(9, 9) : png(5, 5));
+    const run = async (minutes: number) => { for (let i = 0; i < minutes; i++) { clock.at += minute; await reader.tick(() => clock.at); } };
+    const album = Array.from({ length: 12 }, (_, i) => `good${i}`);
+    for (const name of album) post(env, name);
+    post(env, 'bad');
+    await run(24 * 60);
+    assert.ok([...album, 'bad'].every(name => state(env, name) === 'waiting'));
+    assert.equal(error(), `Attachment model returned HTTP ${status}`);
+    assert.ok(asked < 300, `${asked} requests in a day`);
+    // One answer between two outages says nothing against the rest.
+    wrong = false; while (!album.some(name => state(env, name) === 'read')) { clock.at += minute; const before = asked; await reader.tick(() => { if (asked > before) wrong = true; return clock.at; }); }
+    await run(24 * 60);
+    assert.equal(album.filter(name => state(env, name) === 'waiting').length, 11);
+    wrong = false;
+    await run(60);
+    assert.ok(album.every(name => state(env, name) === 'read'));
+    for (let i = 0; i < 4; i++) { post(env, `more${i}`, {}, clock.at); await run(60); }
+    assert.deepEqual([state(env, 'bad'), error()], ['failed', null]);
+    env.store.close();
+  }
 });
 test('trouble is told once, without a word of what an attachment says', async () => {
   let error: Error | undefined = new ModelUnavailable('Attachment model returned HTTP 401');
@@ -758,7 +790,7 @@ test('what the picture model answers', async () => {
   assert.equal(await read(answer(reply('text', `  ${words} `))), words);
   assert.equal(await read(answer(reply('text', '  '))), '');
   assert.equal(await read(answer('```json\n' + reply('photo') + '\n```')), '');
-  await assert.rejects(read(answer(reply('unreadable'))), AttachmentRefused);
+  assert.equal(await read(answer(reply('unreadable'))), undefined);
   for (const respond of [answer(reply('photo'), 'length'), answer('{"kind":')]) {
     await assert.rejects(read(respond), e => !(e instanceof ModelUnavailable) && !(e instanceof AttachmentRefused));
   }
@@ -789,7 +821,7 @@ test('failures of a model: away, or unable to read this one', async () => {
   ] as const) {
     await assert.rejects(read(fail(new TypeError('fetch failed'))), ModelUnavailable, name);
     for (const status of [500, 401, 404]) await assert.rejects(read(() => new Response('', { status })), ModelUnavailable, `${name} ${status}`);
-    for (const status of [400, 413, 422]) await assert.rejects(read(() => new Response('', { status })), unreadable, `${name} ${status}`);
+    for (const status of [400, 413, 422]) await assert.rejects(read(() => new Response('', { status })), (e: Error) => e instanceof ModelUnavailable && e.constructor !== ModelUnavailable, `${name} ${status}`);
     await assert.rejects(read(fail(Object.assign(new Error('late'), { name: 'TimeoutError' }))), { name: 'TimeoutError' }, name);
     for (const body of ['{', '{}']) await assert.rejects(read(() => new Response(body)), unreadable, `${name} ${body}`);
   }
