@@ -34,5 +34,6 @@ COMPOSE="$(git -C "$ROOT" show "$SHA:compose.prod.yaml")" \
 NEXT="compose.next.$SHA.$$.yaml"
 
 echo "deploying $REF ($TAG) to $HOST:$DIR"
-printf '%s\n' "$COMPOSE" | ssh "$HOST" "test -d '$DIR' || { echo '$DIR does not exist on the host; see README.md' >&2; exit 1; }; cat > '$DIR/$NEXT'"
+# Nobody else on the host may change what is about to be started.
+printf '%s\n' "$COMPOSE" | ssh "$HOST" "umask 077; test -d '$DIR' || { echo '$DIR does not exist on the host; see README.md' >&2; exit 1; }; cat > '$DIR/$NEXT'"
 ssh "$HOST" bash -s -- "$DIR" "$TAG" "$NEXT" "${FRESH:-0}" < "$ROOT/scripts/deploy-remote.sh"
