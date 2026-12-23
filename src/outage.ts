@@ -51,11 +51,13 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
     // connection counts, not when the one before it was last heard.
     const last = lastHeard(store), opened = Date.parse(store.get('wa:lastConnected', '')) || null;
     const heard = last === store.get('wa:missedSince', null) ? opened : last;
+    // What was told about the device before it says nothing about this one.
+    for (const name of ['wa', 'unlinked']) if (heard !== null && heard > (told(name) ?? heard)) end(name, null);
     // It replaces a notice of the other kind, because this one waits for the parents.
     if (heard !== null && status.startsWith('needs_attention')) {
       end('wa', null);
       begin('unlinked', heard, `⚠️ WhatsApp отключил этого помощника, последняя связь была ${moment(config, heard)}. Сам он не подключится: /start → Состояние → «Подключить заново». Потом разберу то, что накопилось.`);
-    } else if (heard !== null && now - heard >= OUTAGE && heard > (told('unlinked') ?? 0)) {
+    } else if (heard !== null && now - heard >= OUTAGE && told('unlinked') === null) {
       begin('wa', heard, `⚠️ WhatsApp не на связи с ${moment(config, heard)}. Пробую подключиться снова. Когда получится, разберу то, что накопилось.`);
     }
   }

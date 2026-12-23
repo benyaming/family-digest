@@ -235,6 +235,29 @@ test('a new link that is lost within its first moments is reported from then on'
   assert.deepEqual(texts(service).map(t => t.split(' ').slice(0, 3).join(' ')), ['⚠️ WhatsApp не', '✅ WhatsApp снова', '⚠️ WhatsApp отключил', '⚠️ WhatsApp не', '✅ WhatsApp снова']);
   store.close();
 });
+test('whatever was told about one device, the loss of the next one is told once', () => {
+  const lost = { away: ['reconnecting', 'не на связи'], dropped: ['needs_attention:401', 'отключил этого помощника'] } as const;
+  for (const first of [null, 'away', 'dropped'] as const) for (const second of ['away', 'dropped'] as const) for (const lived of [minute, day]) {
+    const { service, store } = setup(), link = new WhatsApp(service) as any, name = `${first} ${second} ${lived / minute}`;
+    const lose = (kind: keyof typeof lost, at: number) => {
+      whatsapp(service, lost[kind][0]);
+      for (const later of [minute, 3 * hour, 4 * hour, 9 * hour]) { watchOutages(service, at + later, awake); sent(service); }
+    };
+    sqliteAuth(store); whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
+    if (first) lose(first, now);
+    link.forgetSession(); whatsapp(service, 'scan_qr'); watchOutages(service, now + 5 * day, awake);
+    const opened = now + 6 * day;
+    whatsapp(service, 'connected', opened); watchOutages(service, opened + minute / 2, awake); watchOutages(service, opened + lived, awake); sent(service);
+    lose(second, opened + lived);
+    const warned = texts(service).filter(t => t.startsWith('⚠️'));
+    assert.equal(warned.length, first ? 2 : 1, name);
+    assert.ok(warned.at(-1)!.includes(lost[second][1]), name);
+    if (first) assert.ok(warned[0]!.includes(lost[first][1]), name);
+    // One word that the first is over, unless the second device never stayed long enough.
+    assert.equal(texts(service).filter(t => t.startsWith('✅')).length, first && lived === day ? 1 : 0, name);
+    store.close();
+  }
+});
 test('what was missed counts from when the last working link was heard', () => {
   const { service, store } = setup(), link = new WhatsApp(service) as any;
   whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
