@@ -290,6 +290,15 @@ test('every message is in exactly one digest, however late it arrives', async ()
   assert.match(digests[1]!, /^Сводка · 07\.09\.2026, 17:00 — 09\.09\.2026, 20:00/, 'the period starts with the oldest of them');
   store.close();
 });
+test('the first digest after an upgrade includes what arrives late', async () => {
+  const due = Date.parse('2026-09-07T17:00:00Z'), read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => { read.push(...messages.map((m: Message) => m.external_id)); return analysis(messages); } });
+  store.set('schedule:evening', { signature: `0 20 * * *:${service.config.timezone}`, next: due, from: due - day, retryAt: 0, attempts: 0 });
+  service.ingest([fixture('told yesterday', { timestamp: due - day - hour }), fixture('today', { timestamp: due - 2 * hour })]);
+  const scheduler = new Scheduler(service);
+  service.ingest([fixture('late', { timestamp: due - 2 * day })]);
+  await scheduler.tick(due); assert.deepEqual(read, ['late', 'today']); store.close();
+});
 test('a message that arrives while a digest is being written belongs to the next one', async () => {
   const due = Date.parse('2026-09-07T17:00:00Z'), read: string[] = [];
   const { service, store } = setup({ analyze: async messages => {

@@ -5,7 +5,15 @@ export function nextRun(cron: string, timezone: string, after: number) {
 }
 export class Scheduler {
   private running = false;
-  constructor(private service: FamilyService) {}
+  constructor(private service: FamilyService) {
+    // Written by a version that went by the time a message was said. Whatever arrives from here
+    // on, when WhatsApp connects, is new to the next digest.
+    const { config, store } = service;
+    for (const { name } of config.digests) {
+      const state = store.get<object | null>(`schedule:${name}`, null);
+      if (state && !('seen' in state)) store.set(`schedule:${name}`, { ...state, seen: store.lastArrived() });
+    }
+  }
   async tick(now = Date.now()) {
     if (this.running || !this.service.recipients.length) return;
     this.running = true;
