@@ -64,21 +64,25 @@ Two honest limits. Baileys still performs the protocol-level acknowledgements an
 The image carries nothing private: no `.env`, no `config.json`, no database. GHCR publishes it private by default, so either make the package public once in the repository's settings or `docker login ghcr.io` on the server before pulling. Everything secret stays in your environment file and the data volume on the host.
 
 ```sh
-# on the VPS
-mkdir family-brief && cd family-brief
-curl -O https://raw.githubusercontent.com/benyaming/family-digest/main/compose.prod.yaml
-curl -o .env https://raw.githubusercontent.com/benyaming/family-digest/main/.env.example
-# fill in API_TOKEN, LLM_*, TELEGRAM_* — then:
-docker compose -f compose.prod.yaml up -d
+# on the server: one folder with the settings; the user with UID 1000 owns it
+sudo install -d -m 0750 -o 1000 -g 1000 /srv/family-brief
+# fill in .env there from .env.prod.example, and chmod 600 it
+
+# from a checkout, for the commit whose image CI has published (default: origin/main)
+FRESH=1 DEPLOY_HOST=<ssh host> scripts/deploy.sh [git-ref]
 ```
 
-No configuration file is needed. Children, groups and notes are managed from Telegram and stored in the database, so a fresh deployment needs only the environment and a volume; `compose.prod.yaml` deliberately leaves `CONFIG_PATH` unset. A `config.json` is still read if you mount one, which is useful for seeding a group's `name` and `context`.
+The script sends the commit's `compose.prod.yaml`, pins the image `sha-<commit>` by digest, checks the settings with the new image, takes a verified copy of the database into `backups/`, and only then replaces the container. The data live in `data/` beside the compose file. Earlier compose files are kept in `releases/`, and `deploys.log` says what ran when.
 
-The container runs as a non-root user on a read-only root filesystem with all capabilities dropped, and publishes its port on loopback only. Point your existing reverse proxy at `127.0.0.1:8080` if you want the API reachable; nothing outside the VPS needs to reach it for Telegram or WhatsApp to work, since both are outbound connections.
+No configuration file is needed. Children, groups and notes are managed from Telegram and stored in the database, so a fresh deployment needs only the environment; `compose.prod.yaml` deliberately leaves `CONFIG_PATH` unset. A `config.json` is still read if you mount one, which is useful for seeding a group's `name` and `context`.
+
+The container runs as a non-root user on a read-only root filesystem with all capabilities dropped, and publishes its port on loopback only. Point your existing reverse proxy at `127.0.0.1:8080` if you want the API reachable; nothing outside the server needs to reach it for Telegram or WhatsApp to work, since both are outbound connections.
 
 `.github/workflows/publish.yml` builds and pushes to GHCR on every push to `main` and on `v*` tags, for `linux/amd64` and `linux/arm64`. It runs `npm run check` first, so a red suite never ships. **GHCR packages start private** — make it public once in the repo's package settings if you want the image pullable without a login.
 
-Upgrades are `docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d`. The volume carries the WhatsApp session, so it does not need re-linking; database migrations run automatically on start.
+An upgrade is the same command without `FRESH=1`, which only allows starting with no database, and going back is the same command with an older ref. `data/` carries the WhatsApp session, so nothing needs re-linking. Database migrations run on start, so a version from before a migration also needs the copy taken before it: stop the service, delete `data/family.sqlite-wal` and `-shm`, and put the copy from `backups/` in place of `data/family.sqlite`.
+
+Moving to another server means moving that one folder; from an installation that kept its data in a Docker volume, copy the contents of the volume into `data/`. Stop the old copy first and keep it stopped: two copies with one WhatsApp session push each other out, and Telegram gives updates to only one of them.
 
 ## Setup
 
@@ -310,18 +314,17 @@ The implementation uses the [Baileys session and socket APIs](https://baileys.wi
 ## Persistence and operations
 
 - **One running replica per volume.** The scheduler and Telegram poller are designed for one process. SQLite holds history, full-text search, facts, discussion snapshots, auth credentials/keys, scheduling boundaries, update offsets, and a durable delivery queue.
-- **Retries.** Model failures leave live messages pending. Failed digests retain their original start boundary and retry in five minutes; a missed schedule produces one catch-up digest on return. Telegram delivery retries independently for each recipient, respects `retry_after`, and preserves failed multipart ordering. An ambiguous network failure after Telegram accepted a message can still produce a duplicate: delivery is at least once, not exactly once.
+- **Retries.** Model failures leave live messages pending; one the model cannot read is tried ever more rarely, up to once an hour. Failed digests retain their original start boundary and retry in five minutes, and wait as long as it takes when the model is away; a missed schedule produces one catch-up digest on return. Telegram delivery retries independently for each recipient, respects `retry_after`, and preserves failed multipart ordering. An ambiguous network failure after Telegram accepted a message can still produce a duplicate: delivery is at least once, not exactly once.
+- **Outages.** What was said while the service was off, WhatsApp was disconnected or the model was away is read afterwards like fresh messages, up to `alertMaxAgeHours` (two weeks, about as long as WhatsApp keeps a silent linked device) back. An alert about an earlier day says when it was written, and what WhatsApp had not delivered by the time of a digest goes into the next one. After three hours without WhatsApp or the model, or as soon as WhatsApp unlinks the device, the parents get one notice, and another when it is over.
 - **Deduplication.** Ingestion is idempotent by group/message ID. What the parents have been told is kept as events, with the exact text told for each child, which the model is shown when it reads new messages; it says whether a finding is one of them and what changed. Silence needs a positive match with no change, so anything unclear is sent: a repeat is an annoyance, a lost cancellation is worse. Messages are read one at a time in the order they were said, across all groups, each against what the ones before it have told. A change from one child's group leaves what was told for another child as it was; a group with nobody assigned speaks for every child. A change to a known event is sent even when the model is unsure of it or sees nothing to do. If the earlier message is still queued when a change arrives, it is replaced by one that stands on its own. The model can still miss a match or a change; tune your group notes and alert rules against real chats.
 - **Storage.** `retentionDays: 0` keeps history indefinitely. A positive value prunes older source messages, snapshots, sent deliveries, old events, and unconfirmed facts. Confirmed facts and unsent deliveries remain. Existing Telegram messages and your backups are not affected. Database pages and backups are not securely erased by retention cleanup.
-- **Backup.** Stop the service before copying the volume so SQLite and its WAL are consistent. Keep the whole volume, which also contains the linked-device session. For example:
+- **Backup.** One file holds everything, the linked-device session included. Copying it while the service runs would miss what is still in the WAL; this makes a verified copy of a running service:
 
   ```sh
-  docker compose stop
-  docker compose cp family-brief:/app/data ./backup-data
-  docker compose start
+  docker compose exec family-brief node dist/backup.js /app/data/family.sqlite /app/data/copy.sqlite
   ```
 
-  Keep that backup private and encrypted. Restore only into a stopped service, and preserve ownership for the container's `node` user (UID 1000). Do not delete the Docker volume during routine updates.
+  Keep that copy private and encrypted, and off the server. Restore only into a stopped service, without the old `-wal` and `-shm` files, and preserve ownership for the container's `node` user (UID 1000).
 - **Connection problems.** `/status` and the CLI report `scan_qr`, `connected`, `reconnecting`, or `needs_attention:<code>`. Only a logged-out (401) or replaced (440) session needs attention; re-link it from Telegram (Состояние → Подключить заново), which starts from a clean session. Everything else, network drops and server-side errors such as `500 Stream Errored` included, reconnects with backoff and keeps the session, as WhatsApp Web does. Use `/status` to inspect processing/delivery failures as well; container health is only liveness.
 
 ## Current boundaries
@@ -331,6 +334,6 @@ The implementation uses the [Baileys session and socket APIs](https://baileys.wi
 - **Text first.** Text, captions, document filenames, and poll questions are ingested. Images, documents, voice notes, video, and poll vote results are not interpreted. Unread media are labelled; OCR and transcription remain future work.
 - **AI limitations.** Source IDs are checked for existence; that cannot prove a model interpreted the evidence correctly. Confidence is the model's own estimate. A digest can contain mistakes, and an important event can be missed. Review real outputs before relying on alerts. Very long discussions are processed in chronological chunks; a correction outside a chunk's context may not be reconciled with an earlier finding.
 - **Search.** SQLite provides keyword retrieval with AI Hebrew/Russian query expansion, not embedding-based semantic search. Answers use a bounded subset of matches and may miss differently worded or later updates. Saved topics are dated snapshots, not guaranteed current facts. A later edit updates the stored source; already-generated summaries and delivered alerts are not retroactively rewritten.
-- **Data flow.** Selected messages and confirmed family context go to your configured model provider. Digests, alerts, answers, and `/search` results go to the Telegram chats you explicitly configure. Local data are not encrypted by this app; use your VPS/storage security and protect `.env`, the volume, backups, and API token.
+- **Data flow.** Selected messages and confirmed family context go to your configured model provider. Digests, alerts, answers, and `/search` results go to the Telegram chats you explicitly configure. Local data are not encrypted by this app; use your server's storage security and protect `.env`, `data/`, backups, and API token.
 
 Useful next additions after validating the first week of real messages: voice-note transcription, image/PDF reading, explicit reminder/action tracking, and a second WhatsApp account.
