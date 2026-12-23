@@ -191,15 +191,30 @@ export class Store {
     });
   }
   /**
-   * What was said after a message and has been read already: the message was delivered late, or
-   * its attachment took long to read, and it may have been called off since. Of more than a busy
-   * day only both ends are given: "Cancelled, sorry!" stands right under what it calls off, and
-   * what comes days later has to name it, and so was understood when it was read.
+   * What was said in a chat after some of its messages and has been read already: they were
+   * delivered late, or their attachments took long to read, and may have been called off since.
+   * With `pending`, what is still to be read as well.
+   * When it is more than so many characters, what stands closest under any of them is kept first,
+   * and with it the newest. "Cancelled, sorry!" stands right under what it calls off; what comes
+   * days later has to name it, and so was understood, and told, when it was read.
    */
-  saidAfter(message: Message) {
-    const rows = this.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND analyzed=1 AND historical=0 AND text NOT IN (?,?,?) AND coalesce(edited_at,timestamp)>?
-      ORDER BY coalesce(edited_at,timestamp),rowid`).all(message.chat_id, message.id, DELETED, PHOTO, SILENCE, saidAt(message)) as unknown as Message[];
-    return rows.filter((_, i) => i < 60 || i >= rows.length - 60).map(m => ({ ...m, text: m.text.slice(0, 1000) }));
+  saidAfter(messages: Message[], characters: number, pending = false): Message[] {
+    const own = new Set(messages.map(m => m.id)), times = messages.map(saidAt).sort((a, b) => a - b);
+    const rows = (this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,substr(text,1,1999) text,kind,historical,analyzed,revision,edited_at FROM messages
+      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?) AND coalesce(edited_at,timestamp)>? ORDER BY coalesce(edited_at,timestamp),rowid`)
+      .all(messages[0]!.chat_id, +pending, DELETED, PHOTO, SILENCE, times[0]!) as unknown as Message[]).filter(m => !own.has(m.id));
+    let under = 0, room = characters;
+    const ranked = rows.map((row, i) => {
+      while (times.length && times[0]! < saidAt(row)) { times.shift(); under = 0; }
+      return { row, rank: Math.min(under++, rows.length - 1 - i) };
+    }).sort((a, b) => a.rank - b.rank);
+    const kept = new Set(ranked.filter(({ row }) => {
+      const size = JSON.stringify(row).length;
+      if (size > room) return false;
+      room -= size;
+      return true;
+    }).map(({ row }) => row.id));
+    return rows.filter(row => kept.has(row.id));
   }
   /** Gives up on attachments nobody could read for so long that they are no longer to be had. */
   expireAttachments(before: number) { this.db.prepare("UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND received_at<?").run(before); }

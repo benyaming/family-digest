@@ -177,6 +177,22 @@ test('an attachment read late is read with what was said since, and that is not 
     env.store.close();
   }
 });
+test('what stands behind an attachment still waited for is known to what stands before it', async () => {
+  const env = watching();
+  env.service.ingest([fixture('trip', { timestamp: now - 3 * minute, text: 'Экскурсия' })]);
+  const id = post(env, 'a', { timestamp: now - 2 * minute });
+  env.service.ingest([fixture('off', { timestamp: now - minute, text: 'Отменяется' })]);
+  await env.service.analyzePending(now);
+  assert.deepEqual(env.calls, [{ text: 'Экскурсия', earlier: [], later: [UNREAD_PICTURE, 'Отменяется'] }]);
+  env.store.finishAttachment(id, 'wordless', '', now);
+  await env.service.analyzePending(now);
+  assert.deepEqual(env.calls.slice(1), [{ text: 'Отменяется', earlier: ['Экскурсия', PHOTO], later: [] }]);
+  // With nothing to wait for, what is pending is read next, and nobody is told of it before.
+  env.service.ingest([fixture('one', { timestamp: now - 2000, text: 'Раз' }), fixture('two', { timestamp: now - 1000, text: 'Два' })]);
+  await env.service.analyzePending(now);
+  assert.deepEqual(env.calls.slice(2).map(c => c.later), [[], []]);
+  env.store.close();
+});
 test('what counts as said since', () => {
   const said = now - day;
   for (const [name, extra, after, expected, prepare] of [
@@ -197,20 +213,28 @@ test('what counts as said since', () => {
     env.store.insert(fixture('x', { ...extra, timestamp: said + after }), now);
     env.store.db.prepare("UPDATE messages SET analyzed=1 WHERE external_id='x'").run();
     prepare?.(env);
-    assert.deepEqual(env.store.saidAfter(row(env.store, 'a') as unknown as Message).map(m => m.external_id), expected ? ['x'] : [], name);
+    assert.deepEqual(env.store.saidAfter([row(env.store, 'a') as unknown as Message], 18000).map(m => m.external_id), expected ? ['x'] : [], name);
     env.store.close();
   }
 });
-test('of very much said since both ends are given', () => {
-  for (const [count, expected] of [[120, 120], [121, 120]] as const) {
-    const env = setup();
-    post(env, 'a', { timestamp: now - day });
-    env.service.ingest(Array.from({ length: count }, (_, i) => fixture(`m${i}`, { timestamp: now - day + i + 1, text: 'я'.repeat(1500) })));
-    env.store.db.prepare("UPDATE messages SET analyzed=1 WHERE external_id<>'a'").run();
-    const since = env.store.saidAfter(row(env.store, 'a') as unknown as Message), names = since.map(m => m.external_id);
-    assert.deepEqual([since.length, names[0], names.at(-1), since[0]!.text.length, names.includes('m60')], [expected, 'm0', `m${count - 1}`, 1000, count === 120]);
-    env.store.close();
-  }
+test('of more said since than fits, what stands right under each attachment and the newest are kept', () => {
+  const env = setup(), from = now - day;
+  // Two attachments, 100 messages after each, and room for about 60.
+  const late = [0, 1].map(i => { post(env, `late${i}`, { timestamp: from + i * hour }); return row(env.store, `late${i}`) as unknown as Message; });
+  env.service.ingest([0, 1].flatMap(i => Array.from({ length: 100 }, (_, j) => fixture(`${i}-${j}`, { timestamp: from + i * hour + j + 1, text: 'я'.repeat(100) }))));
+  env.store.db.prepare("UPDATE messages SET analyzed=1 WHERE external_id NOT LIKE 'late%'").run();
+  const all = env.store.saidAfter(late, 1e6), size = JSON.stringify(all[0]).length;
+  assert.equal(all.length, 200);
+  const kept = env.store.saidAfter(late, size * 60);
+  assert.ok(kept.length >= 58 && kept.length <= 61, `${kept.length}`);
+  assert.deepEqual(kept.map(m => m.timestamp), kept.map(m => m.timestamp).sort((a, b) => a - b));
+  const names = kept.map(m => m.external_id);
+  for (const name of ['0-0', '0-15', '1-0', '1-15', '1-99', '1-85']) assert.ok(names.includes(name), name);
+  for (const name of ['0-50', '0-99', '1-50']) assert.ok(!names.includes(name), name);
+  // One far too long to fit takes nothing from the others.
+  env.store.edit(group, '1-99', 'я'.repeat(5000), now); env.store.markAnalyzed([String(row(env.store, '1-99').id)]);
+  assert.deepEqual(env.store.saidAfter([late[1]!], size * 4.5).map(m => m.external_id), ['1-0', '1-1', '1-2', '1-98']);
+  env.store.close();
 });
 test('an edit of what was said since has the attachment read anew', async () => {
   const seen: string[][] = [];
@@ -239,8 +263,8 @@ test('the model is told what was said since only when there is something, and no
   await model.analyze([message!], {});
   await model.analyze([message!], {}, [], [{ ...message!, text: 'Отменяется' }]);
   const [without, with_] = bodies.map(b => ({ told: b.messages[0]!.content, data: JSON.parse(b.messages[1]!.content) }));
-  assert.ok(!without!.told.includes('later is what was said') && !('later' in without!.data));
-  assert.ok(with_!.told.includes('later is what was said'));
+  assert.ok(!without!.told.includes('later is what else was said') && !('later' in without!.data));
+  assert.ok(with_!.told.includes('later is what else was said'));
   assert.equal(with_!.data.later[0].text, 'Отменяется');
   assert.ok(bodies.every(b => !b.messages[1]!.content.includes('attachment')));
   env.store.close();
@@ -273,27 +297,27 @@ test('an attachment read after a digest is in the next one, once', async () => {
   }
 });
 test('a digest reads a late attachment with what was said since, and tells none of that again', async () => {
-  const calls: { read: string[]; later: string[] }[] = [];
-  const env = setup({ analyze: async (messages, _context, _earlier, later = []) => {
-    calls.push({ read: messages.map(m => m.external_id), later: later.map(m => m.external_id) });
+  const calls: { read: string[]; later: string[]; known: boolean }[] = [];
+  const env = setup({ analyze: async (messages, context, _earlier, later = []) => {
+    calls.push({ read: messages.map(m => m.external_id), later: later.map(m => m.external_id), known: 'knownEvents' in (context as object) });
     const old = later.map(m => ({ ...analysis([m]).findings[0]!, title: `повтор ${m.external_id}` }));
     return { ...analysis(messages), findings: [...analysis(messages).findings, ...old] };
   } });
   const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z');
   await scheduler.tick(due - 3 * day);
-  const late = post(env, 'late', { timestamp: due - 2 * day - hour }, due - 2 * day);
+  const late = post(env, 'late', { timestamp: due - 2 * day - hour }, due - 2 * day), again = post(env, 'again', { timestamp: due - day - minute }, due - day);
   const say = (id: string, at: number) => { env.service.ingest([fixture(id, { timestamp: at })]); env.store.markAnalyzed([String(row(env.store, id).id)]); };
   say('before', due - 2 * day - 2 * hour); say('cancelled', due - day - hour);
   await scheduler.tick(due - 2 * day); await scheduler.tick(due - day);
   calls.length = 0;
-  env.store.finishAttachment(late, 'read', words, due - hour);
-  say('today', due - minute);
+  for (const id of [late, again]) env.store.finishAttachment(id, 'read', words, due - hour);
+  env.service.ingest([fixture('today', { timestamp: due - minute })]);
   await scheduler.tick(due);
-  assert.deepEqual(calls, [{ read: ['late'], later: ['cancelled', 'today'] }, { read: ['today'], later: [] }]);
+  assert.deepEqual(calls, [{ read: ['late'], later: ['cancelled', 'again', 'today'], known: true }, { read: ['again'], later: ['today'], known: true }, { read: ['today'], later: [], known: false }]);
   const text = String(env.store.db.prepare('SELECT text FROM outbox ORDER BY rowid DESC LIMIT 1').get()!.text);
   assert.match(text, /экскурсии/); assert.doesNotMatch(text, /повтор/);
   await scheduler.tick(due + day);
-  assert.equal(calls.length, 2); env.store.close();
+  assert.equal(calls.length, 3); env.store.close();
 });
 test('an attachment read while one digest is written is in the other, and in the next of the first', async () => {
   const batches: string[] = [];
@@ -334,12 +358,13 @@ test('a digest counts only the attachments that stayed unread', async () => {
   env.store.close();
 });
 test('an emergency heard late is not news once staff has answered it, and one said after the answer is', async () => {
-  for (const [name, minutes, expected] of [['said before the answer', 10, 0], ['said after it', 1, 1]] as const) {
+  for (const [name, minutes, expected] of [['said before the answer', 10, 0], ['before it, and new', 10, 1], ['said after it', 1, 1]] as const) {
     const env = setup({ analyze: async (messages, context) => {
       const result = analysis(messages), staff = messages[0]!.external_id === 'answer';
       Object.assign(result.findings[0]!, { title: 'Дети заперты во дворе', priority: 'urgent', basis: staff ? 'announcement' : 'report' });
       const known = (context as { knownEvents?: { id: string }[] }).knownEvents ?? [];
       result.findings[0]!.event = known[0]?.id ?? null;
+      if (name === 'before it, and new' && messages[0]!.kind === 'audio') result.findings[0]!.change = 'Забрать сейчас.';
       return result;
     } });
     env.service.ingest([fixture('report', { timestamp: now - 20 * minute }), fixture('answer', { timestamp: now - 5 * minute })]);

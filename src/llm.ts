@@ -100,7 +100,7 @@ export class JsonModel implements Model {
   async analyze(messages: Message[], context: unknown, earlier: Message[] = [], later: Message[] = []) {
     const result = await this.json(analysisSchema, `Summarize all substantive topics and explicit parent actions. Collapse chatter, greetings and repeated reminders.
 messages are new and all of them have to be accounted for. earlier, when present, is what was said just before: use it only to understand the new messages, and never make a finding of what only earlier says.${later.length ? `
-later is what was said after the new messages, and it has been dealt with: never make a finding of what only later says, but tell the new messages as they stand after it. What later calls off leaves nothing to do and is routine, unless knownEvents shows the parents were told of it. What later changes is told only as changed. The sources of a finding always include the new message it is about.` : ''}
+later is what else was said since the first of the new messages, and it is dealt with by itself: never make a finding of what only later says. Take it and the new messages in the order of their timestamps, and tell the new ones as they stand after all of it. What later calls off leaves nothing to do and is routine, unless knownEvents shows the parents were told of it. What later changes is told only as changed. The sources of a finding always include the new message it is about.` : ''}
 Every new post that asks something of parents or children gets its finding; naming it in the overview is not enough.
 Use latest corrections within the provided context. Do not call ordinary discussions or distant events urgent.
 Only urgent means immediate safety or a same-day operational change needing attention right now.

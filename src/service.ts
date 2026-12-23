@@ -176,13 +176,16 @@ export class FamilyService {
       if (!selected.length) continue;
       const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
       // What was said before the period is read by itself, with what was said since: a trip may
-      // have been called off in a message that an earlier digest has told.
-      const late = selected.filter(m => m.timestamp < from), current = selected.filter(m => m.timestamp >= from);
-      for (const chunk of [...chunkMessages(late, this.config.chunkCharacters), ...chunkMessages(current, this.config.chunkCharacters)]) {
+      // have been called off in a message that an earlier digest has told. Attachments one by
+      // one, for between two of them a model loses the order of "trip", "cancelled", "back on".
+      const late = selected.filter(m => m.timestamp < from), attached = late.filter(m => m.attachment === 'read');
+      const batches = [...attached.map(m => [m]), late.filter(m => m.attachment !== 'read'), selected.filter(m => m.timestamp >= from)];
+      for (const chunk of batches.flatMap(batch => chunkMessages(batch, this.config.chunkCharacters))) {
         if (!this.chatIds.includes(group.id)) break;
         const own = new Set(chunk.map(m => m.id));
-        const since = chunk[0]!.timestamp < from ? this.store.saidAfter(chunk[0]!).filter(m => !own.has(m.id)) : [];
-        const analysis = await this.model.analyze(chunk, this.context(group, to), [], since);
+        const analysis = chunk[0]!.timestamp < from
+          ? await this.model.analyze(chunk, { ...this.context(group, to), knownEvents: this.shownEvents(group, to) }, [], this.store.saidAfter(chunk, this.config.chunkCharacters, true))
+          : await this.model.analyze(chunk, this.context(group, to));
         analysis.findings = analysis.findings.filter(f => f.sources.some(id => own.has(id)));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
         note.overviews.push(analysis.overview);
@@ -253,7 +256,9 @@ export class FamilyService {
             .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
           // A picture full of text is cut, for the words under it come first, and so is a long talk.
           const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
-          const later = this.store.saidAfter(message);
+          // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.
+          const held = this.waiting(now).some(m => m.chat_id === group.id && this.awaitsAttachment(m, now));
+          const later = this.store.saidAfter([message], this.config.chunkCharacters, held);
           // A message larger than one model call is split. Every fragment is analysed and
           // their findings are collected into one decision, so an action in the first part
           // and an unrelated one in the last both survive, and neither is published until
@@ -333,10 +338,11 @@ export class FamilyService {
   }
   /**
    * More of what parents say about a matter they raised. It is news again only as an
-   * emergency: the first one while nobody has answered, or one that follows an answer.
+   * emergency: the first one while nobody has answered, or one that follows an answer. One
+   * heard late, and said before the answer, has to say something the parents were not told.
    */
   private talk(finding: Finding, event: FamilyEvent, at: number) {
-    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' ? at >= event.saidAt : !event.urgent));
+    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' ? at >= event.saidAt || !!this.changeIn(finding) : !event.urgent));
   }
   /** Staff speaking for the first time to what parents raised. */
   private answers(finding: Finding, event: FamilyEvent) { return finding.basis !== 'report' && event.basis === 'report'; }

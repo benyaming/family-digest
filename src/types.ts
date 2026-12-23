@@ -74,7 +74,7 @@ export interface Memory { key: string; value: string; confirmed: number; sources
 export interface Model {
   /**
    * `earlier` is what was said before `messages`: it explains them and is not reported on. Nor is
-   * `later`, said after them and read before: it may have changed them or called them off.
+   * `later`, said since the first of them and read by itself: it may have changed them or called them off.
    */
   analyze(messages: Message[], context: unknown, earlier?: Message[], later?: Message[]): Promise<Analysis>;
   digest(groups: DigestGroup[], context: unknown): Promise<Digest>;
