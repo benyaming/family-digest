@@ -141,8 +141,10 @@ export async function unpackVoice(file: Buffer, limit = MAX_VOICE_SECONDS): Prom
   if (file.toString('latin1', 0, 4) !== 'OggS' || head < 0) throw new AttachmentRefused('Not a voice message');
   for (; head >= 0; head = file.indexOf('OpusHead', head + 1)) if (!(file[head + 9]! <= 2) || file[head + 18] !== 0) throw new AttachmentRefused('Too many channels');
   const decoder = new OggOpusDecoder(), sound: Buffer[] = [];
-  let samples = 0;
-  const add = ({ channelData, samplesDecoded, sampleRate }: { channelData: Float32Array[]; samplesDecoded: number; sampleRate: number }) => {
+  let samples = 0, damaged = 0;
+  const add = ({ channelData, samplesDecoded, sampleRate, errors }: { channelData: Float32Array[]; samplesDecoded: number; sampleRate: number; errors: unknown[] }) => {
+    // The decoder writes a line to the log for every packet it cannot make out, and a file may hold millions.
+    if ((damaged += errors.length) > 100) throw new AttachmentRefused('Too damaged');
     const step = sampleRate / RATE, length = Math.floor(samplesDecoded / step), piece = Buffer.alloc(length * 2);
     if ((samples += length) > limit * RATE) throw new AttachmentRefused('Too long');
     for (let i = 0; i < length; i++) {
@@ -197,11 +199,8 @@ export class AttachmentReader {
       }
     } finally { this.busy = false; }
   }
-  /** Whoever unlinks WhatsApp, here or on the phone, expects nothing more to be fetched. What waits goes on once a new link is made. */
-  private linked() {
-    const { store } = this.service;
-    return store.get<string | null>('wa:lastConnected', null) !== '' && !store.get<string>('wa:status', '').startsWith('needs_attention');
-  }
+  /** Whoever unlinks WhatsApp, here or on the phone, expects nothing more to be fetched, and until it is connected nobody knows whether they did. */
+  private linked() { return this.service.store.get<string>('wa:status', 'disabled') === 'connected'; }
   /** What /status says about the model, and once the log. */
   private trouble(error: string | null) {
     if (error && error !== this.told) this.log?.warn({ kind: this.kind, reason: error }, 'The model for attachments does not answer; they wait');

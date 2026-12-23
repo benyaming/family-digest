@@ -412,6 +412,7 @@ test('a voice notice replaced by a text before it was sent keeps its warning wit
 function reading(env = setup(), answer: (source: string) => string | undefined | Promise<string> = () => words,
   fetched: (source: string) => Buffer | Promise<Buffer> = () => Buffer.from('file'), kind: 'image' | 'audio' = 'image') {
   const clock = { at: now }, asked: string[] = [], downloads: string[] = [], warnings: string[] = [];
+  env.store.set('wa:status', 'connected');
   let current = '';
   const reader = new AttachmentReader(env.service, kind, { read: async () => { asked.push(current); return answer(current); } },
     { warn: (_details: object, text: string) => { warnings.push(text); } } as never,
@@ -494,6 +495,7 @@ test('a request refused for its settings costs no attachment, one refused for it
       return wrong || bad ? new Response('', { status }) : Response.json({ choices: [{ message: { content: '{"kind":"text","text":"слова"}' }, finish_reason: 'stop' }] });
     }) as typeof fetch);
     const env = setup(), clock = { at: now }, error = () => env.store.get('attachments:image:error', null);
+    env.store.set('wa:status', 'connected');
     const reader = new AttachmentReader(env.service, 'image', model, undefined, async source => source === 'bad' ? png(9, 9) : png(5, 5));
     const run = async (minutes: number) => { for (let i = 0; i < minutes; i++) { clock.at += minute; await reader.tick(() => clock.at); } };
     const album = Array.from({ length: 12 }, (_, i) => `good${i}`);
@@ -630,17 +632,19 @@ test('a message deleted, or its group turned off, during the download is never s
     }
   }
 });
-test('nothing is fetched or sent while WhatsApp is unlinked, and what waits goes on after', async () => {
-  for (const [key, off, on] of [['wa:lastConnected', '', '2026-09-07T12:00:00.000Z'], ['wa:status', 'needs_attention:401', 'connected'], ['wa:status', 'needs_attention:440', 'connected']] as const) {
+test('nothing is fetched or sent unless WhatsApp is connected, and what waits goes on after', async () => {
+  // A link that was taken back is "connecting" again after a restart, until WhatsApp refuses it.
+  for (const status of ['disabled', 'connecting', 'scan_qr', 'reconnecting', 'needs_attention:401', 'needs_attention:440']) {
     let during = () => {};
     const env = reading(setup(), undefined, () => { during(); return Buffer.from('file'); });
+    const be = (status: string) => env.store.set('wa:status', status);
     post(env, 'a');
-    env.store.set(key, off); await env.tick();
-    assert.deepEqual([env.downloads, env.asked], [[], []]);
-    env.store.set(key, on); during = () => env.store.set(key, off); await env.tick();
-    assert.deepEqual([env.downloads, env.asked], [['a'], []]);
-    env.store.set(key, on); during = () => {}; await env.tick(now + hour);
-    assert.equal(state(env, 'a'), 'read'); env.store.close();
+    be(status); await env.tick();
+    assert.deepEqual([env.downloads, env.asked], [[], []], status);
+    be('connected'); during = () => be(status); await env.tick();
+    assert.deepEqual([env.downloads, env.asked], [['a'], []], status);
+    be('connected'); during = () => {}; await env.tick(now + hour);
+    assert.equal(state(env, 'a'), 'read', status); env.store.close();
   }
 });
 test('a recording that is no longer wanted once it is unpacked is not sent', async () => {
@@ -756,10 +760,10 @@ function page(sequence: number, packets: Buffer[]) {
   const header = Buffer.alloc(27); header.write('OggS', 0, 'latin1'); header.writeUInt32LE(7, 14); header.writeUInt32LE(sequence, 18); header[26] = packets.length;
   return Buffer.concat([header, Buffer.from(packets.map(p => p.length)), ...packets]);
 }
-function opus(channels: number, family = 0, pages = 1) {
+function opus(channels: number, family = 0, pages = 1, packet = [0x1f, 2]) {
   const head = Buffer.alloc(19); head.write('OpusHead', 0, 'latin1'); head[8] = 1; head[9] = channels; head.writeUInt32LE(48000, 12); head[18] = family;
   // Two bytes that stand for 120 milliseconds.
-  const packets = Array.from({ length: 255 }, () => Buffer.from([0x1f, 2]));
+  const packets = Array.from({ length: 255 }, () => Buffer.from(packet));
   return Buffer.concat([page(0, [head]), page(1, [Buffer.concat([Buffer.from('OpusTags'), Buffer.alloc(8)])]), ...Array.from({ length: pages }, (_, i) => page(i + 2, packets))]);
 }
 test('a small file that would unpack into gigabytes is refused', { timeout: 60000 }, async () => {
@@ -770,6 +774,16 @@ test('a small file that would unpack into gigabytes is refused', { timeout: 6000
     ['many channels in a second stream', Buffer.concat([tone, opus(255, 255)]), /channels/],
     ['twenty minutes in thirty kilobytes', opus(2, 0, 40), /long/],
   ] as const) await assert.rejects(unpackVoice(file), (e: Error) => e instanceof AttachmentRefused && reason.test(e.message), name);
+});
+test('a voice message of nothing but damage is given up early, and one with a little is not', async () => {
+  const original = console.error, logged: unknown[] = [];
+  console.error = (...line: unknown[]) => { logged.push(line); };
+  try {
+    // A packet that says it holds no frame, which is not allowed.
+    await assert.rejects(unpackVoice(opus(1, 0, 400, [0x1f, 0])), /damaged/i);
+    assert.ok(logged.length > 100 && logged.length < 1000, `${logged.length} lines`);
+    assert.ok(samplesOf(await unpackVoice(Buffer.concat([opus(1), page(3, Array.from({ length: 20 }, () => Buffer.from([0x1f, 0])))]))).length > 0);
+  } finally { console.error = original; }
 });
 test('a damaged voice message is refused or gives a sound file, and never hangs', { timeout: 30000 }, async () => {
   for (const [name, bytes] of [
