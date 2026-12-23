@@ -51,7 +51,7 @@ for (const row of history.prepare('SELECT chat_id,created_at,result FROM analyse
 const active = (m: Message) => (activeAt.get(m.chat_id) ?? []).some(at => at >= m.timestamp && at - m.timestamp < 3 * POLL);
 
 // Older messages are context only, as they would have been on the day.
-const rows = history.prepare('SELECT * FROM messages WHERE timestamp>=? AND timestamp<? ORDER BY timestamp,id').all(from - 6 * 3600000, to) as unknown as Message[];
+const rows = history.prepare('SELECT * FROM messages WHERE timestamp>=? AND timestamp<? ORDER BY timestamp,rowid').all(from - 6 * 3600000, to) as unknown as Message[];
 const polls = new Map<number, Message[]>();
 for (const m of rows) {
   const at = (Math.floor(m.timestamp / POLL) + 1) * POLL;

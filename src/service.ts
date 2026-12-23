@@ -30,6 +30,8 @@ export function isQuiet(c: Config, now: number): boolean {
 }
 export class FamilyService {
   private analyzing = false;
+  /** In how many passes a pending message has failed analysis. */
+  private failed = new Map<string, number>();
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
@@ -167,21 +169,22 @@ export class FamilyService {
       const pending = this.store.pending(this.chatIds);
       const stale = pending.filter(m => m.timestamp < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
-      const failures: unknown[] = [];
+      for (const m of stale) this.failed.delete(m.id);
+      const failures: unknown[] = [], held = new Set<string>();
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written.
       for (const message of pending.filter(m => !stale.includes(m)).sort((a, b) => saidAt(a) - saidAt(b))) {
         const group = this.groups.find(g => g.id === message.chat_id);
-        if (!group) continue;
+        if (!group || held.has(group.id)) continue;
         try {
           // Include a small recent conversation window so replies/corrections have context.
-          // WhatsApp counts in seconds: of two messages in one, only the one already read is earlier.
+          // Of two messages in one second only the one already read is earlier.
           const start = saidAt(message);
           const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1))
-            ORDER BY timestamp DESC,id DESC LIMIT 15`)
+            ORDER BY timestamp DESC,rowid DESC LIMIT 15`)
             .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
-          const context = earlier.filter(m => m.text.length < 2000);
+          const context = earlier.reverse().filter(m => m.text.length < 2000);
           // Compared with what was told for this group's children. What another child's
           // parents know only helps to recognise the event.
           const knownEvents = [...this.knownEvents(now)].map(([id, events]) => {
@@ -217,10 +220,18 @@ export class FamilyService {
               this.tell(current, finding, `alert:${decision}:${ordinal}`, saidAt(message), now);
             }
           });
+          this.failed.delete(message.id);
         } catch (error) {
           // A message that lost its race is not a failure worth reporting: it is still
           // pending and the corrected text will be analysed on the next pass.
-          if (!(error instanceof StaleMessage)) failures.push(error);
+          if (error instanceof StaleMessage) continue;
+          failures.push(error);
+          // What followed in its chat waits for it, or a correction would be read before what
+          // it corrects. Not for ever: a message the model can never read, and only that one,
+          // must not silence the chat. Three passes outlast a passing fault of the model.
+          const passes = (this.failed.get(message.id) ?? 0) + 1;
+          this.failed.set(message.id, passes);
+          if (passes < 3) held.add(group.id);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');

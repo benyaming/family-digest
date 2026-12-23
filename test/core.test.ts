@@ -1018,16 +1018,33 @@ test('each message is read alone, after what was said before it, with what that 
     seen.push({ read: messages.map(m => m.external_id), earlier: earlier.map(m => m.external_id), known: knownOf(context).flatMap(e => e.told.map(t => t.title)) });
     return messages[0]!.external_id === 'a' ? analysis(messages) : { overview: '', memories: [], findings: [] };
   } });
-  // The last two were sent within one second.
-  service.ingest([fixture('c', { timestamp: now - 30000 }), fixture('b', { timestamp: now - 30000 }), fixture('a', { timestamp: now - 40000 })]);
+  // All but the first were sent within one second, in this order, whatever their ids hash to.
+  const last = ['b', 'c', 'd', 'e'];
+  service.ingest([...last.map(id => fixture(id, { timestamp: now - 30000 })), fixture('a', { timestamp: now - 40000 })]);
   await service.analyzePending(now);
-  const title = seen[1]!.known;
-  assert.equal(title.length, 1);
-  const [, second, third] = seen;
-  assert.deepEqual(seen[0], { read: ['a'], earlier: [], known: [] });
-  assert.deepEqual(second!.earlier, ['a'], 'not the one of the same second that is still to be read');
-  assert.deepEqual([...third!.earlier].sort(), ['a', ...second!.read].sort());
-  assert.deepEqual(third!.known, title);
+  assert.deepEqual(seen.map(s => s.read), [['a'], ...last.map(id => [id])]);
+  assert.deepEqual(seen.map(s => s.earlier), [[], ['a'], ['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd']]);
+  assert.deepEqual(seen.map(s => s.known.length), [0, 1, 1, 1, 1]);
+  store.close();
+});
+test('what follows a message the model failed on waits for it, but not for ever and not in other chats', async () => {
+  const read: string[] = []; let broken = 2;
+  const { service, store } = setup({ analyze: async messages => {
+    const id = messages[0]!.external_id; read.push(id);
+    if (id === 'moved' && broken-- > 0) throw new Error('offline');
+    return { overview: '', memories: [], findings: [] };
+  } }, twoChildren);
+  const burst = () => service.ingest([fixture('moved', { timestamp: now - 50000 }), fixture('back', { timestamp: now - 40000 }), fixture('other', { chatId: second, timestamp: now - 30000 })]);
+  burst();
+  await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), ['moved', 'other']);
+  await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), ['moved']);
+  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['moved', 'back']);
+  assert.equal(store.stats().pendingAnalysis, 0);
+  // One that never succeeds lets the others through on its third pass.
+  store.db.prepare('UPDATE messages SET analyzed=0').run(); broken = Infinity;
+  for (const expected of [['moved', 'other'], ['moved'], ['moved', 'back'], ['moved']]) {
+    await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), expected);
+  }
   store.close();
 });
 test('another child is told in the words of their own group, not in those still queued for the first', async () => {
