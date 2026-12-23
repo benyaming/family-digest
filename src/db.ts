@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import type { IncomingMessage, Message, Memory } from './types.js';
+import type { FamilyEvent, IncomingMessage, Message, Memory } from './types.js';
 
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const PARTICLES = ['ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש'];
@@ -19,6 +19,25 @@ export function searchVariants(token: string): string[] {
   for (const base of bases) if (base.length >= 3) for (const particle of PARTICLES) variants.add(particle + base);
   return [...variants];
 }
+/**
+ * Cuts a long text into Telegram-sized parts at a line break, else at a space. Lengths are
+ * UTF-16 units, which is what Telegram's 4096 limit counts.
+ */
+export function splitText(text: string, max = 3500): string[] {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    const window = rest.slice(0, max);
+    let cut = window.lastIndexOf('\n');
+    if (cut < max / 2) cut = Math.max(cut, window.lastIndexOf(' '));
+    // An unbroken run has no good place to cut; only never split a surrogate pair.
+    if (cut <= 0) cut = /[\uD800-\uDBFF]$/.test(window) ? max - 1 : max;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^[\n ]/, '');
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
 export class Store {
   db: DatabaseSync;
   constructor(path: string) {
@@ -29,7 +48,7 @@ export class Store {
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, external_id TEXT NOT NULL,
         sender TEXT NOT NULL, timestamp INTEGER NOT NULL, text TEXT NOT NULL,
         kind TEXT NOT NULL, historical INTEGER NOT NULL, analyzed INTEGER NOT NULL DEFAULT 0,
-        alerted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+        alerted INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, edited_at INTEGER,
         UNIQUE(chat_id, external_id)
       );
       CREATE INDEX IF NOT EXISTS messages_time ON messages(timestamp, chat_id);
@@ -45,12 +64,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, value TEXT NOT NULL, confirmed INTEGER NOT NULL, sources TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, title TEXT NOT NULL, fingerprint TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS alerts_fingerprint ON alerts(fingerprint, created_at);
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, occurrence INTEGER NOT NULL, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL, chats TEXT NOT NULL,
+        basis TEXT NOT NULL, urgent INTEGER NOT NULL, due_at INTEGER, said_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
         urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT
+        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT, event_id INTEGER
       );
     `);
     // One transaction for schema, data and version together. Three autocommitted steps meant
@@ -79,6 +101,17 @@ export class Store {
         this.db.exec('PRAGMA user_version=6');
       });
     }
+    if (version < 7) {
+      this.transaction(() => {
+        const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
+        if (!outboxColumns.some(c => c.name === 'event_id')) this.db.exec('ALTER TABLE outbox ADD COLUMN event_id INTEGER');
+        const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+        if (!messageColumns.some(c => c.name === 'edited_at')) this.db.exec('ALTER TABLE messages ADD COLUMN edited_at INTEGER');
+        // Superseded by events. It held a title and a hash, too little to seed an event from.
+        this.db.exec('DROP TABLE IF EXISTS alerts');
+        this.db.exec('PRAGMA user_version=7');
+      });
+    }
   }
   close() { this.db.close(); }
   transaction<T>(fn: () => T): T {
@@ -101,33 +134,32 @@ export class Store {
   }
   messages(from: number, to: number, chats: string[], limit = 20001): Message[] {
     if (!chats.length) return [];
-    return this.db.prepare(`SELECT * FROM messages WHERE timestamp>=? AND timestamp<? AND chat_id IN (${chats.map(() => '?')}) ORDER BY timestamp,id LIMIT ?`)
+    return this.db.prepare(`SELECT * FROM messages WHERE timestamp>=? AND timestamp<? AND chat_id IN (${chats.map(() => '?')}) ORDER BY timestamp,rowid LIMIT ?`)
       .all(from, to, ...chats, limit) as unknown as Message[];
   }
   pending(chats: string[], limit = 300): Message[] {
     if (!chats.length) return [];
-    // Take turns between chats. A chat whose messages keep failing analysis holds its
-    // backlog at the front of the queue, and a global oldest-first window would let it
-    // starve newer messages in every other chat until that backlog ages out.
-    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision FROM (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,id) turn FROM messages
+    // Chosen by taking turns between chats. A chat whose messages keep failing analysis holds
+    // its backlog at the front of the queue, and a global oldest-first window would let it
+    // starve newer messages in every other chat until that backlog ages out. Returned in the
+    // order they were said; of two messages in one second, the first to arrive was said first.
+    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
+        SELECT *, rowid arrived, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
         WHERE analyzed=0 AND historical=0 AND chat_id IN (${chats.map(() => '?')})
-      ) ORDER BY turn,timestamp,id LIMIT ?`)
+        ORDER BY turn,timestamp,arrived LIMIT ?
+      ) ORDER BY coalesce(edited_at,timestamp),arrived`)
       .all(...chats, limit) as unknown as Message[];
   }
   /**
-   * Completes exactly the message revisions a unit of work claimed, or reports that it cannot.
-   * Every target must still be pending at the revision the work was computed against; if one
-   * was edited or already completed while the model was running, the caller rolls the whole
-   * unit back rather than publishing a decision about text that has since changed.
+   * Completes a message at the revision its analysis read, or reports that it cannot. If the
+   * message was edited or already completed while the model was running, or its context was
+   * edited, the caller rolls back rather than publishing a decision about superseded text.
    */
-  completeUnit(targets: { id: string; revision: number }[], context: { id: string; revision: number }[] = []) {
-    const complete = this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=? AND revision=? AND analyzed=0');
-    for (const target of targets) if (complete.run(target.id, target.revision).changes !== 1) return false;
-    // Context is evidence the unit did not own, so only its identity has to still hold.
+  complete(message: Pick<Message, 'id' | 'revision'>, context: Pick<Message, 'id' | 'revision'>[] = []) {
+    if (this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=? AND revision=? AND analyzed=0').run(message.id, message.revision).changes !== 1) return false;
+    // Context is evidence, not work, so only its text has to still hold.
     const unchanged = this.db.prepare('SELECT 1 FROM messages WHERE id=? AND revision=?');
-    for (const row of context) if (!unchanged.get(row.id, row.revision)) return false;
-    return true;
+    return context.every(row => !!unchanged.get(row.id, row.revision));
   }
   markAnalyzed(ids: string[]) {
     const stmt = this.db.prepare('UPDATE messages SET analyzed=1 WHERE id=?');
@@ -157,13 +189,41 @@ export class Store {
       value=excluded.value,confirmed=excluded.confirmed,sources=excluded.sources,updated_at=excluded.updated_at
       WHERE excluded.confirmed=1 OR memory.confirmed=0`).run(key, value, +confirmed, JSON.stringify(sources), now);
   }
+  /**
+   * What can still be repeated, changed or called off: told or mentioned within two weeks, not
+   * yet past, or still queued. The limit is several times what a family's groups
+   * produce in two weeks, and what is queued or ahead comes first.
+   */
+  openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
+    return this.db.prepare(`SELECT id,occurrence,title,told,children,chats,basis,urgent,due_at dueAt,said_at saidAt FROM events
+      WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY id IN (${Store.queuedEvents}) DESC, coalesce(due_at>?,0) DESC, updated_at DESC, id DESC LIMIT ?`)
+      .all(now - 14 * 86400000, now - 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)), chats: JSON.parse(String(row.chats)) })) as unknown as FamilyEvent[];
+  }
+  private static queuedEvents = 'SELECT event_id FROM outbox WHERE sent_at IS NULL AND event_id IS NOT NULL';
+  /** Without an occurrence the event is the first of its own. */
+  addEvent(event: Omit<FamilyEvent, 'id' | 'occurrence'> & { occurrence?: number }, now = Date.now()): number {
+    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,chats,basis,urgent,due_at,said_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), JSON.stringify(event.chats), event.basis, +event.urgent, event.dueAt, event.saidAt, now).lastInsertRowid);
+    if (!event.occurrence) this.db.prepare('UPDATE events SET occurrence=id WHERE id=?').run(id);
+    return id;
+  }
+  /** Talk about an event keeps it known, so that a reminder weeks later is still a repeat. */
+  mentionEvent(occurrence: number, now = Date.now()) { this.db.prepare('UPDATE events SET updated_at=? WHERE occurrence=?').run(now, occurrence); }
+  /** Leaves an event with the children it still describes, or drops it when there are none. */
+  narrowEvent(id: number, children: string[]) {
+    if (children.length) this.db.prepare('UPDATE events SET children=? WHERE id=?').run(JSON.stringify(children), id);
+    else this.db.prepare('DELETE FROM events WHERE id=?').run(id);
+  }
+  /** Takes back what is still queued about an event for one chat, so newer facts can replace it. */
+  withdraw(eventId: number, chatId: string): { urgent: boolean } | undefined {
+    const rows = this.db.prepare('DELETE FROM outbox WHERE event_id=? AND chat_id=? AND sent_at IS NULL RETURNING urgent').all(eventId, chatId);
+    return rows.length ? { urgent: rows.some(row => !!row.urgent) } : undefined;
+  }
   forget(key: string) { return this.db.prepare('DELETE FROM memory WHERE key=?').run(key).changes; }
-  enqueue(key: string, chatId: string, text: string, silent = false, urgent = false, now = Date.now(), parseMode?: string) {
-    // Split by Unicode code points, keeping below Telegram's UTF-16 message limit.
-    const points = Array.from(text || 'Нет новых сообщений.');
-    for (let i = 0, part = 0; i < points.length; i += 1800, part++) {
-      this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode) VALUES(?,?,?,?,?,?,?)`)
-        .run(hash(`${key}\0${chatId}\0${part}`), chatId, points.slice(i, i + 1800).join(''), +silent, +urgent, now, parseMode ?? null);
+  enqueue(key: string, chatId: string, text: string, silent = false, urgent = false, now = Date.now(), parseMode?: string, eventId?: number) {
+    for (const [part, piece] of splitText(text || 'Нет новых сообщений.').entries()) {
+      this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode,event_id) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(hash(`${key}\0${chatId}\0${part}`), chatId, piece, +silent, +urgent, now, parseMode ?? null, eventId ?? null);
     }
   }
   // A QR is useless as text in a chat, so pairing images ride the same retrying outbox.
@@ -191,7 +251,9 @@ export class Store {
     this.transaction(() => {
       this.db.prepare('DELETE FROM messages WHERE timestamp<?').run(before);
       this.db.prepare('DELETE FROM analyses WHERE created_at<?').run(before);
-      this.db.prepare('DELETE FROM alerts WHERE created_at<?').run(before);
+      // An event outlives its retention while its notice is queued or its day is ahead: without
+      // it, a cancellation could no longer take that notice back.
+      this.db.prepare(`DELETE FROM events WHERE updated_at<? AND (due_at IS NULL OR due_at<?) AND id NOT IN (${Store.queuedEvents})`).run(before, now - 86400000);
       this.db.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND created_at<?').run(before);
       this.db.prepare('DELETE FROM memory WHERE confirmed=0 AND updated_at<?').run(before);
     });

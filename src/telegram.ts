@@ -69,7 +69,6 @@ export class Telegram {
     { command: 'summary', description: 'Сводка за период, например /summary 24h' },
     { command: 'ask', description: 'Вопрос по истории сообщений' },
     { command: 'search', description: 'Поиск оригиналов на иврите' },
-    { command: 'source', description: 'Показать исходное сообщение по ID' },
     { command: 'topics', description: 'Что обсуждалось' },
     { command: 'status', description: 'Состояние сервиса' },
     { command: 'help', description: 'Список всех команд' },
@@ -159,7 +158,7 @@ export class Telegram {
     const service = this.service, store = service.store;
     if (!direct && Telegram.management.has(cmd)) return 'Настройка — в личном чате со мной: откройте диалог с ботом и отправьте /start.\nЗдесь можно спрашивать: /summary 24h, /ask вопрос, или просто напишите вопрос текстом.';
     switch (cmd) {
-      case '/help': return 'Семейный помощник\n/link +9725XXXXXXXX — подключить WhatsApp кодом\n/link qr — подключить по QR-коду\n/kids — дети и их группы\n/kid add Имя — добавить ребёнка\n/kid Имя описание — контекст ребёнка\n/chats — группы: отслеживаемые и доступные\n/watch N Имя [комментарий] — привязать группу к ребёнку\n/note N текст — комментарий к группе\n/confirm — подтвердить факты из комментария\n/unwatch N — перестать\n/unlink — отвязать WhatsApp\n/summary 24h [группа] — сводка\n/ask Когда экскурсия? — вопрос по истории\n/search טיול — поиск оригиналов\n/source ID — исходное сообщение\n/memory — подтверждённые факты\n/candidates — предложенные факты\n/remember ключ = факт — сохранить/подтвердить\n/forget ключ — удалить факт\n/topics [слово] — обсуждавшиеся темы\n/status — состояние\nМожно задавать вопросы обычным текстом на русском.';
+      case '/help': return 'Семейный помощник\n/link +9725XXXXXXXX — подключить WhatsApp кодом\n/link qr — подключить по QR-коду\n/kids — дети и их группы\n/kid add Имя — добавить ребёнка\n/kid Имя описание — контекст ребёнка\n/chats — группы: отслеживаемые и доступные\n/watch N Имя [комментарий] — привязать группу к ребёнку\n/note N текст — комментарий к группе\n/confirm — подтвердить факты из комментария\n/unwatch N — перестать\n/unlink — отвязать WhatsApp\n/summary 24h [группа] — сводка\n/ask Когда экскурсия? — вопрос по истории\n/search טיול — поиск оригиналов\n/memory — подтверждённые факты\n/candidates — предложенные факты\n/remember ключ = факт — сохранить/подтвердить\n/forget ключ — удалить факт\n/topics [слово] — обсуждавшиеся темы\n/status — состояние\nМожно задавать вопросы обычным текстом на русском.';
       case '/summary': {
         const hours = durationHours(words[0]), to = Date.now();
         return (await service.summarize(to - hours * 3600000, to, words.slice(1).join(' ') || undefined)).text;
@@ -168,7 +167,6 @@ export class Telegram {
         if (!args) return 'Пример: /search טיול';
         return store.search(args, service.chatIds, 10).map(m => service.formatSource(m)).join('\n\n') || 'Совпадений нет. /ask умеет переводить запрос на иврит.';
       }
-      case '/source': { const m = store.source(args, service.chatIds); return m ? service.formatSource(m) : 'Сообщение не найдено или срок хранения истёк.'; }
       // One implementation of each screen: the menu owns it, this is the text view.
       case '/chats': return (await this.menu.route('groups', chatId)).text;
       case '/kids': return (await this.menu.route('kids', chatId)).text;
@@ -268,7 +266,7 @@ export class Telegram {
         return 'WhatsApp отвязан. Сохранённая история остаётся. Подключить заново: /link';
       }
       case '/memory': return store.memories().map(m => `${m.key} = ${m.value}`).join('\n\n') || 'Фактов пока нет. /remember имя.класс = 2А';
-      case '/candidates': return store.memories(false).filter(m => !m.confirmed).slice(0, 20).map(m => `${m.key} = ${m.value}\nИсточники: ${JSON.parse(m.sources).join(', ')}`).join('\n\n') || 'Новых предложений нет. Подтвердить факт: /remember ключ = факт';
+      case '/candidates': return store.memories(false).filter(m => !m.confirmed).slice(0, 20).map(m => `${m.key} = ${m.value}`).join('\n\n') || 'Новых предложений нет. Подтвердить факт: /remember ключ = факт';
       case '/remember': {
         const split = args.indexOf('=');
         if (split < 1 || !args.slice(split + 1).trim()) return 'Формат: /remember ключ = факт';
@@ -530,6 +528,8 @@ export class Telegram {
           // pacing measured from the last send survives across separate deliver() calls.
           const since = Date.now() - this.lastSend;
           if (since < 1100) await delay(1100 - since);
+          // A newer notice may have replaced this one while the pass was waiting.
+          if (!db.prepare('SELECT 1 FROM outbox WHERE id=? AND sent_at IS NULL').get(String(row.id))) continue;
           if (row.photo) await this.sendPhoto(chatId, String(row.photo), String(row.text), !!row.silent, this.service.store);
           else if (row.markup) {
             const result = await this.call('sendMessage', { chat_id: chatId, text: row.text, reply_markup: JSON.parse(String(row.markup)),

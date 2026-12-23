@@ -6,12 +6,13 @@ This is a working first version, with automated integration tests. Connecting yo
 
 ## What you can do
 
-- Request `/summary 24h`, `/summary 7d`, or `/summary 48h Название группы`.
+- Request `/summary 24h`, `/summary 7d`, or `/summary 48h Название группы`. A digest lists what there is to do (**Сделать**), then a line or two for each group with something else worth knowing (**В группах**), and counts attachments it could not read.
 - Receive a scheduled Russian digest, initially at **20:00 in Asia/Hebron**. Add multiple schedules if you prefer a morning and evening digest.
 - Receive separate alerts for actionable cancellations, pickup changes, safety notices, and nearby deadlines. Routine conversation goes into summaries. Normal notifications wait through quiet hours, initially 22:00–07:00; urgent notices and replies to your commands bypass them.
-- Ask `/ask Когда экскурсия и что нужно взять?`, or type a question in Russian. The assistant creates Hebrew search terms, retrieves original messages, and answers with sources.
+- Hear about each thing once, across all groups. Follow-up talk, reminders and the same notice forwarded elsewhere stay silent; a change of time, place or date, a cancellation or a new requirement is sent as just the change. A notice already known that turns up in another child's group is sent once as «Также …». Everything one post asks for is one message. An open question is not an alert. Something parents raise among themselves is sent when it starts and once more when staff answers it; what they add in between waits for the digest, unless it becomes an emergency.
+- Ask `/ask Когда экскурсия и что нужно взять?`, or type a question in Russian. The assistant creates Hebrew search terms, retrieves original messages, and answers from them. Alerts, digests and answers carry no quotes or message IDs.
 - Keep parent-confirmed family facts with `/remember`, review AI suggestions with `/candidates`, and inspect saved discussion topics with `/topics`.
-- Read the original Hebrew source with `/source ID`. Every significant finding has source IDs, and alerts include original excerpts.
+- Look up the original Hebrew messages with `/search`. Every finding still records its source IDs, available through the API and MCP.
 - Let **Nous Research Hermes Agent** use the same history, memory, and summaries through MCP.
 
 ## How it works
@@ -22,7 +23,7 @@ flowchart LR
   B --> DB[(SQLite history + search)]
   DB --> AI[Configurable AI model]
   F[Family context + confirmed memory] --> AI
-  AI --> D[Digests + cited answers]
+  AI --> D[Digests + answers]
   AI --> A[Actionable alert filter]
   A --> O[Persistent delivery queue]
   D --> O
@@ -114,7 +115,7 @@ LLM_MODEL=your-exact-model-id
 WHATSAPP_ENABLED=true
 ```
 
-`LLM_BASE_URL` should end at the API version prefix, such as `/v1`; the application adds `/chat/completions`. `LLM_JSON_MODE=false` omits `response_format` for providers that don't implement it, but the returned JSON still must pass validation. The model is called for periodic analysis, requested/scheduled digests, and questions. Broad historical summaries make one request per text chunk, so start with a short period and check quality and usage.
+`LLM_BASE_URL` should end at the API version prefix, such as `/v1`; the application adds `/chat/completions`. `LLM_JSON_MODE=false` omits `response_format` for providers that don't implement it, but the returned JSON still must pass validation. The model is called once for every new message, and for requested/scheduled digests and questions. Broad historical summaries make one request per text chunk, so start with a short period and check quality and usage.
 
 ### 2. Set up Telegram for both parents
 
@@ -170,9 +171,9 @@ Your direct chat needs no extra configuration: a private chat's ID is your own u
 
 **Add a child.** *Дети → ➕ Добавить ребёнка*, then send the name. Tap the child to add a description — class, teacher, activities — which makes the digests noticeably better.
 
-**Attach groups.** *Группы* lists what WhatsApp reports, re-read each time you open it. Tap a group and the bot asks whose messages these are; tap the child and it starts analysing. Tapping a group you already follow offers a comment, a different child, or turning it off.
+**Attach groups.** *Группы* lists what WhatsApp reports, re-read each time you open it. Tap a group and the bot asks whose messages these are; tap the child and it starts analysing. Tapping a group you already follow offers a comment, a different child, or turning it off. Once a group is off, its messages and the alerts they led to are no longer sent to the model, so the same notice from another group alerts once more. Facts you confirmed stay until `/forget`.
 
-**Tell it about a group.** Tap *📝 Комментарий* and reply in plain words — "важное пишет учительница Рина, физкультура по вторникам". The note is yours, so it is trusted and goes to the model with every analysis of that group. The bot also shows what it understood from the note and offers *✅ Сохранить факты*; those are the *model's* reading of your words, so they stay out of the prompt until you tap. This is the same rule that governs facts picked out of ordinary messages, which you review with `/candidates`.
+**Tell it about a group.** Tap *📝 Комментарий* and reply in plain words — "важное пишет учительница Рина, физкультура по вторникам". The note is yours, so it is trusted and goes to the model with every analysis of that group, and it outranks the general alert rules both ways: what you call irrelevant is not alerted, and in a group you call always important, anything asked of parents or children is. The bot also shows what it understood from the note and offers *✅ Сохранить факты*; those are the *model's* reading of your words, so they stay out of the prompt until you tap. This is the same rule that governs facts picked out of ordinary messages, which you review with `/candidates`.
 
 Typing still works for everything — `/kids`, `/watch 2 Даниэль`, `/note 2 текст` — and any plain sentence is treated as a question. The buttons exist so you never need to know that.
 
@@ -268,7 +269,7 @@ mcp_servers:
 
 Hermes must be able to run Docker under its OS account. The MCP adapter inherits the container's API token, so you don't need to copy it into Hermes configuration. Reload MCP or restart Hermes, then ask:
 
-> Посмотри в семейных чатах, что нам нужно подготовить детям на завтра. Приведи источники.
+> Посмотри в семейных чатах, что нам нужно подготовить детям на завтра.
 
 If Hermes runs elsewhere, use an SSH connection to the VPS to launch that same command, or run the adapter locally against an SSH-tunneled API. The project does not expose a public HTTP MCP endpoint. The Hermes [MCP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp/) explains stdio configuration and tool filtering.
 
@@ -300,6 +301,8 @@ npm run dev
 
 Tests use fake model and Telegram transports, an in-memory or temporary SQLite database, and a real MCP stdio client/server handshake. They make no live model calls and send no Telegram messages. The container can be built with `docker build -t family-brief:local .`.
 
+`scripts/replay.ts` runs stored history through the alert pipeline with your model and prints what the parents would have been told had nothing been told before, or the digest with `--digest`. It opens a copy of the database read-only, writes to a new one and has no WhatsApp or Telegram client; usage is at the top of the file.
+
 After building, `node scripts/smoke-docker.mjs` verifies an isolated container's authenticated API, Hebrew import/search, non-root execution, read-only filesystem, CLI, and persistence through restart. It creates and removes only its own temporary container and volume.
 
 The implementation uses the [Baileys session and socket APIs](https://baileys.wiki/authentication/session-management), [Telegram Bot API](https://core.telegram.org/bots/api), [Chat Completions API contract](https://developers.openai.com/api/reference/typescript/resources/chat/subresources/completions/methods/create), and [official MCP SDK](https://github.com/modelcontextprotocol/typescript-sdk).
@@ -308,8 +311,8 @@ The implementation uses the [Baileys session and socket APIs](https://baileys.wi
 
 - **One running replica per volume.** The scheduler and Telegram poller are designed for one process. SQLite holds history, full-text search, facts, discussion snapshots, auth credentials/keys, scheduling boundaries, update offsets, and a durable delivery queue.
 - **Retries.** Model failures leave live messages pending. Failed digests retain their original start boundary and retry in five minutes; a missed schedule produces one catch-up digest on return. Telegram delivery retries independently for each recipient, respects `retry_after`, and preserves failed multipart ordering. An ambiguous network failure after Telegram accepted a message can still produce a duplicate: delivery is at least once, not exactly once.
-- **Deduplication.** Ingestion is idempotent by group/message ID. A unit of analysis publishes one decision, identified by the group and the exact message revisions it read — never by model wording, which differs between fragments and between attempts. Within a decision, findings sharing an event key are merged, so one action reported five times by five fragments is one alert and two genuinely different actions both survive. Across decisions a repeat check compares the group, the revisions of the cited messages, the title and the normalized source text: the same notice forwarded by another parent is suppressed, while the same words arriving as a later revision — a closure reinstated — are not. Semantically similar rewordings can still escape it; tune the alert rules against real chats.
-- **Storage.** `retentionDays: 0` keeps history indefinitely. A positive value prunes older source messages, snapshots, sent deliveries, old alerts, and unconfirmed facts. Confirmed facts and unsent deliveries remain. Existing Telegram messages and your backups are not affected. Database pages and backups are not securely erased by retention cleanup.
+- **Deduplication.** Ingestion is idempotent by group/message ID. What the parents have been told is kept as events, with the exact text told for each child, which the model is shown when it reads new messages; it says whether a finding is one of them and what changed. Silence needs a positive match with no change, so anything unclear is sent: a repeat is an annoyance, a lost cancellation is worse. Messages are read one at a time in the order they were said, across all groups, each against what the ones before it have told. A change from one child's group leaves what was told for another child as it was; a group with nobody assigned speaks for every child. A change to a known event is sent even when the model is unsure of it or sees nothing to do. If the earlier message is still queued when a change arrives, it is replaced by one that stands on its own. The model can still miss a match or a change; tune your group notes and alert rules against real chats.
+- **Storage.** `retentionDays: 0` keeps history indefinitely. A positive value prunes older source messages, snapshots, sent deliveries, old events, and unconfirmed facts. Confirmed facts and unsent deliveries remain. Existing Telegram messages and your backups are not affected. Database pages and backups are not securely erased by retention cleanup.
 - **Backup.** Stop the service before copying the volume so SQLite and its WAL are consistent. Keep the whole volume, which also contains the linked-device session. For example:
 
   ```sh
@@ -328,6 +331,6 @@ The implementation uses the [Baileys session and socket APIs](https://baileys.wi
 - **Text first.** Text, captions, document filenames, and poll questions are ingested. Images, documents, voice notes, video, and poll vote results are not interpreted. Unread media are labelled; OCR and transcription remain future work.
 - **AI limitations.** Source IDs are checked for existence; that cannot prove a model interpreted the evidence correctly. Confidence is the model's own estimate. A digest can contain mistakes, and an important event can be missed. Review real outputs before relying on alerts. Very long discussions are processed in chronological chunks; a correction outside a chunk's context may not be reconciled with an earlier finding.
 - **Search.** SQLite provides keyword retrieval with AI Hebrew/Russian query expansion, not embedding-based semantic search. Answers use a bounded subset of matches and may miss differently worded or later updates. Saved topics are dated snapshots, not guaranteed current facts. A later edit updates the stored source; already-generated summaries and delivered alerts are not retroactively rewritten.
-- **Data flow.** Selected messages and confirmed family context go to your configured model provider. Digests, alerts, and source excerpts go to the Telegram chats you explicitly configure. Local data are not encrypted by this app; use your VPS/storage security and protect `.env`, the volume, backups, and API token.
+- **Data flow.** Selected messages and confirmed family context go to your configured model provider. Digests, alerts, answers, and `/search` results go to the Telegram chats you explicitly configure. Local data are not encrypted by this app; use your VPS/storage security and protect `.env`, the volume, backups, and API token.
 
 Useful next additions after validating the first week of real messages: voice-note transcription, image/PDF reading, explicit reminder/action tracking, and a second WhatsApp account.
