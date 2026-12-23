@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 /** An error whose message was written for the reader: it is safe, and useful, to show. */
 export class ReplyError extends Error {}
+/** The model could not be asked at all, which says nothing about what it was asked. */
+export class ModelUnavailable extends Error {}
 
 export interface Message {
   id: string; chat_id: string; external_id: string; sender: string;

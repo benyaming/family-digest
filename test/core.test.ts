@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, splitText } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
-import { findingSchema, type Analysis, type Finding, type Message } from '../src/types.js';
+import { findingSchema, ModelUnavailable, type Analysis, type Finding, type Message } from '../src/types.js';
 import { chunkMessages, isQuiet, type FamilyService } from '../src/service.js';
 import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
@@ -1046,6 +1046,53 @@ test('what follows a message the model failed on waits for it, but not for ever 
     await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), expected);
   }
   store.close();
+});
+test('an outage never ends the wait, and neither does an edit made while the model is reading', async () => {
+  const read: string[] = []; let edit = false, down = true;
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(messages[0]!.external_id);
+    if (down) throw new ModelUnavailable('down');
+    if (edit) { edit = false; editBy(service, 'trip', now - 45000, 'מחר טיול, להביא מים'); }
+    return { overview: '', memories: [], findings: [] };
+  } });
+  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
+  for (let pass = 0; pass < 5; pass++) await assert.rejects(service.analyzePending(now));
+  assert.deepEqual(read.splice(0), Array(5).fill('trip'));
+  down = false; edit = true;
+  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip'], 'the text it read is no longer there');
+  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'off']);
+  store.close();
+});
+test('messages of one second are read in the order they arrived, in one chat or in several', async () => {
+  const { store } = setup();
+  const ids = Array.from({ length: 6 }, (_, i) => `m${i}`), chats = [group, second, 'c@g.us', 'd@g.us', 'e@g.us', 'f@g.us'];
+  ids.forEach((id, i) => store.insert(fixture(id, { chatId: chats[i]!, timestamp: now })));
+  assert.deepEqual(store.pending(chats).map(m => m.external_id), ids);
+  store.close();
+});
+test('an old post edited today is read; one left as it was is not', async () => {
+  const read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
+  service.ingest([fixture('trip'), fixture('old', { timestamp: now - 1000 })]);
+  store.db.prepare('UPDATE messages SET timestamp=?').run(now - 3 * 86400000);
+  editBy(service, 'trip', now - 60000, 'הטיול מבוטל');
+  await service.analyzePending(now);
+  assert.deepEqual(read, ['trip']);
+  assert.equal(store.stats().pendingAnalysis, 0);
+  store.close();
+});
+test('only a refusal of the request itself counts against the message', async () => {
+  const ask = (answer: () => Promise<Response>) => new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true }, answer as typeof fetch).searchTerms('?');
+  const status = (code: number) => async () => new Response('', { status: code });
+  const cases: [string, () => Promise<Response>, boolean][] = [
+    ['400', status(400), false], ['413', status(413), false], ['422', status(422), false],
+    ['401', status(401), true], ['429', status(429), true], ['500', status(500), true], ['503', status(503), true],
+    ['no network', async () => { throw new TypeError('fetch failed'); }, true],
+    ['timeout', async () => { throw new DOMException('slow', 'TimeoutError'); }, false],
+    ['no JSON', async () => new Response('{}'), false]];
+  await Promise.all(cases.map(async ([name, answer, unavailable]) => {
+    await assert.rejects(ask(answer), (e: unknown) => { assert.equal(e instanceof ModelUnavailable, unavailable, name); return true; });
+  }));
 });
 test('another child is told in the words of their own group, not in those still queued for the first', async () => {
   const { service, store } = setup({ analyze: async (messages, context) => {

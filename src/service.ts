@@ -1,7 +1,7 @@
 import { hash, Store } from './db.js';
 import type { Config, Group } from './config.js';
 import { escapeHtml } from './menu.js';
-import { ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
+import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
 /** A message that changed under its analysis while the model was running. */
@@ -30,7 +30,7 @@ export function isQuiet(c: Config, now: number): boolean {
 }
 export class FamilyService {
   private analyzing = false;
-  /** In how many passes a pending message has failed analysis. */
+  /** In how many passes the model was asked about a pending message and failed. */
   private failed = new Map<string, number>();
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
@@ -167,7 +167,7 @@ export class FamilyService {
     this.analyzing = true;
     try {
       const pending = this.store.pending(this.chatIds);
-      const stale = pending.filter(m => m.timestamp < now - this.config.alertMaxAgeHours * 3600000);
+      const stale = pending.filter(m => saidAt(m) < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       for (const m of stale) this.failed.delete(m.id);
       const failures: unknown[] = [], held = new Set<string>();
@@ -222,16 +222,18 @@ export class FamilyService {
           });
           this.failed.delete(message.id);
         } catch (error) {
-          // A message that lost its race is not a failure worth reporting: it is still
-          // pending and the corrected text will be analysed on the next pass.
+          // What follows in its chat waits for it, or a correction would be read before what
+          // it corrects. A message that lost its race is not a failure worth reporting: its
+          // corrected text will be analysed on the next pass.
+          held.add(group.id);
           if (error instanceof StaleMessage) continue;
           failures.push(error);
-          // What followed in its chat waits for it, or a correction would be read before what
-          // it corrects. Not for ever: a message the model can never read, and only that one,
-          // must not silence the chat. Three passes outlast a passing fault of the model.
+          if (error instanceof ModelUnavailable) continue;
+          // One the model can never read must not silence its chat, so the wait ends on the
+          // third pass. That is long enough for an unlucky answer, and an outage is not counted.
           const passes = (this.failed.get(message.id) ?? 0) + 1;
           this.failed.set(message.id, passes);
-          if (passes < 3) held.add(group.id);
+          if (passes >= 3) held.delete(group.id);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');

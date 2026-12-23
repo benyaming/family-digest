@@ -144,9 +144,9 @@ export class Store {
     // backlog at the front of the queue, and a global oldest-first window would let it
     // starve newer messages in every other chat until that backlog ages out.
     return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
+        SELECT *, rowid arrived, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
         WHERE analyzed=0 AND historical=0 AND chat_id IN (${chats.map(() => '?')})
-      ) ORDER BY turn,timestamp,id LIMIT ?`)
+      ) ORDER BY turn,timestamp,arrived LIMIT ?`)
       .all(...chats, limit) as unknown as Message[];
   }
   /**
