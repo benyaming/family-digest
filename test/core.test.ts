@@ -1047,7 +1047,7 @@ test('what follows a message the model failed on waits for it, but not for ever 
   }
   store.close();
 });
-test('an outage never ends the wait, and neither does an edit made while the model is reading', async () => {
+test('a short outage does not end the wait, and neither does an edit made while the model is reading', async () => {
   const read: string[] = []; let edit = false, down = true;
   const { service, store } = setup({ analyze: async messages => {
     read.push(messages[0]!.external_id);
@@ -1068,6 +1068,23 @@ test('messages of one second are read in the order they arrived, in one chat or 
   const ids = Array.from({ length: 6 }, (_, i) => `m${i}`), chats = [group, second, 'c@g.us', 'd@g.us', 'e@g.us', 'f@g.us'];
   ids.forEach((id, i) => store.insert(fixture(id, { chatId: chats[i]!, timestamp: now })));
   assert.deepEqual(store.pending(chats).map(m => m.external_id), ids);
+  // Nor does it matter that one chat has more to say, or how few are taken.
+  store.insert(fixture('hello', { chatId: group, timestamp: now - 60000 }));
+  assert.deepEqual(store.pending(chats).map(m => m.external_id), ['hello', ...ids]);
+  assert.deepEqual(store.pending(chats, 3).map(m => m.external_id), ['hello', 'm1', 'm2'], 'one from each chat first');
+  store.close();
+});
+test('a message the server always refuses holds its chat for an hour, not for the day', async () => {
+  const read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(messages[0]!.external_id);
+    if (messages[0]!.external_id === 'bad') throw new ModelUnavailable('HTTP 500');
+    return { overview: '', memories: [], findings: [] };
+  } });
+  service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
+  let passes = 0;
+  while (!read.includes('next')) { passes++; await assert.rejects(service.analyzePending(now)); }
+  assert.equal(passes, 60, 'one a minute');
   store.close();
 });
 test('an old post edited today is read; one left as it was is not', async () => {
@@ -1283,8 +1300,9 @@ test('a post edited later is not context for what was said before the edit', asy
   const { service, store } = setup({ analyze: async (messages, _context, earlier = []) => { seen.push([...earlier.map(m => `(${m.external_id})`), ...messages.map(m => m.external_id)]); return { overview: '', memories: [], findings: [] }; } }, twoChildren);
   service.ingest([fixture('post', { timestamp: now - 60000 }), fixture('reply', { timestamp: now - 50000 }), fixture('other', { chatId: second, timestamp: now - 45000 })]);
   editBy(service, 'post', now - 40000, 'הטיול מבוטל');
+  service.ingest([fixture('last', { timestamp: now - 30000 })]);
   await service.analyzePending(now);
-  assert.deepEqual(seen, [['reply'], ['other'], ['(reply)', 'post']]);
+  assert.deepEqual(seen, [['reply'], ['other'], ['(reply)', 'post'], ['(reply)', '(post)', 'last']]);
   store.close();
 });
 test('an edit from a clock running behind still applies, and is no older than its message', () => {

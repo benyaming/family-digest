@@ -30,7 +30,7 @@ export function isQuiet(c: Config, now: number): boolean {
 }
 export class FamilyService {
   private analyzing = false;
-  /** In how many passes the model was asked about a pending message and failed. */
+  /** How far a pending message has used up the wait of what follows it in its chat. */
   private failed = new Map<string, number>();
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
@@ -174,7 +174,7 @@ export class FamilyService {
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written.
-      for (const message of pending.filter(m => !stale.includes(m)).sort((a, b) => saidAt(a) - saidAt(b))) {
+      for (const message of pending.filter(m => !stale.includes(m))) {
         const group = this.groups.find(g => g.id === message.chat_id);
         if (!group || held.has(group.id)) continue;
         try {
@@ -182,7 +182,7 @@ export class FamilyService {
           // Of two messages in one second only the one already read is earlier.
           const start = saidAt(message);
           const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1))
-            ORDER BY timestamp DESC,rowid DESC LIMIT 15`)
+            ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
             .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
           const context = earlier.reverse().filter(m => m.text.length < 2000);
           // Compared with what was told for this group's children. What another child's
@@ -228,12 +228,11 @@ export class FamilyService {
           held.add(group.id);
           if (error instanceof StaleMessage) continue;
           failures.push(error);
-          if (error instanceof ModelUnavailable) continue;
-          // One the model can never read must not silence its chat, so the wait ends on the
-          // third pass. That is long enough for an unlucky answer, and an outage is not counted.
-          const passes = (this.failed.get(message.id) ?? 0) + 1;
-          this.failed.set(message.id, passes);
-          if (passes >= 3) held.delete(group.id);
+          // One the model can never read must not silence its chat, so the wait ends: after three
+          // failures over the message itself, or an hour of polls in which the model was away.
+          const spent = (this.failed.get(message.id) ?? 0) + (error instanceof ModelUnavailable ? this.config.alertPollSeconds / 3600 : 1 / 3);
+          this.failed.set(message.id, spent);
+          if (spent > 0.999) held.delete(group.id);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');

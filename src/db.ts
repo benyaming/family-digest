@@ -139,14 +139,15 @@ export class Store {
   }
   pending(chats: string[], limit = 300): Message[] {
     if (!chats.length) return [];
-    // WhatsApp counts in seconds. Of two messages in one, the first to arrive was said first.
-    // Take turns between chats. A chat whose messages keep failing analysis holds its
-    // backlog at the front of the queue, and a global oldest-first window would let it
-    // starve newer messages in every other chat until that backlog ages out.
+    // Chosen by taking turns between chats. A chat whose messages keep failing analysis holds
+    // its backlog at the front of the queue, and a global oldest-first window would let it
+    // starve newer messages in every other chat until that backlog ages out. Returned in the
+    // order they were said; of two messages in one second, the first to arrive was said first.
     return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
         SELECT *, rowid arrived, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
         WHERE analyzed=0 AND historical=0 AND chat_id IN (${chats.map(() => '?')})
-      ) ORDER BY turn,timestamp,arrived LIMIT ?`)
+        ORDER BY turn,timestamp,arrived LIMIT ?
+      ) ORDER BY coalesce(edited_at,timestamp),arrived`)
       .all(...chats, limit) as unknown as Message[];
   }
   /**
