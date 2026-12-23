@@ -151,8 +151,46 @@ test('after an outage everything is read in order, whenever the model comes back
       { groups: [{ id: group, name: 'Класс' }, { id: 'b@g.us', name: 'Сад' }] });
     service.ingest(['a', 'b', 'c', 'd'].map((id, i) => fixture(id, { timestamp: now - 5000 + i * 1000, ...(i % 2 ? { chatId: 'b@g.us' } : {}) })));
     for (let i = 0; i < 10; i++) await service.analyzePending(now + i * minute).catch(() => {});
-    assert.deepEqual(read, returns % 2 ? ['b', 'd', 'a', 'c'] : ['a', 'b', 'c', 'd'], String(returns)); store.close();
+    assert.deepEqual(read, ['a', 'b', 'c', 'd'], String(returns)); store.close();
   }
+});
+test('while days are caught up with, what is said now is read first', async () => {
+  const read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(messages[0]!.external_id);
+    // Both arrive while the backlog is being read.
+    if (read.length === 2) service.ingest([fixture('now', { timestamp: now - minute }), fixture('late', { timestamp: now - 20 * hour })]);
+    return { overview: '', memories: [], findings: [] };
+  } });
+  service.ingest([1, 2, 3, 4].map(i => fixture(`old${i}`, { timestamp: now - (30 - i) * hour })));
+  await service.analyzePending(now);
+  assert.deepEqual(read, ['old1', 'old2', 'now', 'old3', 'old4', 'late']); store.close();
+});
+test('a queue of the last minutes is read in the order it was said', async () => {
+  const read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
+  service.ingest([fixture('a', { timestamp: now - 40 * minute }), fixture('b', { timestamp: now - 20 * minute }), fixture('c', { timestamp: now - minute })]);
+  await service.analyzePending(now); assert.deepEqual(read, ['a', 'b', 'c']); store.close();
+});
+test('a model that fails late in a long pass has been away since then, not since the pass began', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now });
+  let down = false, count = 0;
+  const { service, store } = setup(reachable(() => down, { analyze: async () => { t.mock.timers.tick(hour); if (++count === 4) down = true; return { overview: '', memories: [], findings: [] }; } }));
+  service.ingest([1, 2, 3, 4, 5].map(i => fixture(`m${i}`, { timestamp: now - (30 - i) * hour })));
+  await assert.rejects(service.analyzePending());
+  assert.equal(store.get('model:failingSince', null), now + 4 * hour);
+  watchOutages(service, Date.now() + minute, awake); assert.deepEqual(texts(service), []); store.close();
+});
+test('a device the parents unlinked and link again weeks later is not an outage', () => {
+  const { service, store } = setup(), link = new WhatsApp(service) as any;
+  whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
+  sqliteAuth(store); link.forgetSession(); whatsapp(service, 'disabled'); watchOutages(service, now + 19 * day, awake);
+  for (const [i, status] of ['connecting', 'scan_qr', 'connecting'].entries()) { whatsapp(service, status); watchOutages(service, now + 19 * day + i * minute, awake); }
+  whatsapp(service, 'connected', now + 19 * day + 5 * minute); watchOutages(service, now + 20 * day, awake);
+  assert.deepEqual(texts(service), []);
+  // From here on it is an ordinary connection again.
+  whatsapp(service, 'reconnecting'); watchOutages(service, now + 20 * day + 3 * hour, awake);
+  assert.equal(texts(service).length, 1); store.close();
 });
 test('a queue that emptied by age ends the outage only when the model answers', async () => {
   let down = true;

@@ -32,6 +32,8 @@ export function isQuiet(c: Config, now: number): boolean {
 export function moment(c: Config, at: number): string {
   return new Intl.DateTimeFormat('ru-RU', { timeZone: c.timezone, day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }).format(at);
 }
+/** No answer at all, as opposed to a bad one. */
+const silent = (error: unknown) => error instanceof ModelUnavailable || (error instanceof Error && error.name === 'TimeoutError');
 export class FamilyService {
   /** Whether a change to what was just told may be about to be read. */
   analyzing = false;
@@ -192,24 +194,36 @@ export class FamilyService {
     }
     return { text: parts.join('\n'), messageCount: messages.length, from, to };
   }
-  async analyzePending(now = Date.now()) {
+  /** What waits to be read, in the order it is read. */
+  private queue(now: number) {
+    const pending = this.store.pending(this.chatIds);
+    // In the order it was said across all groups, so a cancellation finds its notice and an
+    // answer its question, however close together they were written. Only while an outage of
+    // hours is caught up with does what is said right now go first: it may be an emergency.
+    if (!pending.length || saidAt(pending[0]!) > now - 3600000) return pending;
+    const fresh = (m: Message) => saidAt(m) > now - 900000;
+    return [...pending.filter(fresh), ...pending.filter(m => !fresh(m))];
+  }
+  /** Reads what is pending, one message at a time, each against what the ones before it have told. */
+  async analyzePending(at?: number) {
     if (this.analyzing) return;
     this.analyzing = true;
+    // A pass that catches up with days may itself take an hour.
+    const clock = () => at ?? Date.now();
     try {
       const pending = this.store.pending(this.chatIds);
-      const stale = pending.filter(m => saidAt(m) < now - this.config.alertMaxAgeHours * 3600000);
+      const stale = pending.filter(m => saidAt(m) < clock() - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       for (const m of stale) this.failed.delete(m.id);
       // With nothing left to read, only asking tells whether it is over.
-      if (stale.length === pending.length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, now);
-      const failures: unknown[] = [], held = new Set<string>();
-      // One message at a time, in the order they were said across all groups. Each is read
-      // against what the one before it has told, so a cancellation finds its notice and an
-      // answer its question, however close together they were written.
-      for (const message of pending.filter(m => !stale.includes(m))) {
-        const group = this.groups.find(g => g.id === message.chat_id);
-        const before = this.failed.get(message.id);
-        if (!group || held.has(group.id) || (before && now < before.retryAt)) continue;
+      if (stale.length === pending.length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, clock());
+      const failures = new Map<string, unknown>(), held = new Set<string>(), tried = new Set<string>();
+      for (;;) {
+        const now = clock();
+        const message = this.queue(now).find(m => !tried.has(m.id) && !held.has(m.chat_id) && now >= (this.failed.get(m.id)?.retryAt ?? 0));
+        const group = message && this.groups.find(g => g.id === message.chat_id);
+        if (!message || !group) break;
+        tried.add(message.id);
         try {
           // Include a small recent conversation window so replies/corrections have context.
           // Of two messages in one second only the one already read is earlier.
@@ -249,6 +263,7 @@ export class FamilyService {
             }
           });
           this.failed.delete(message.id);
+          failures.delete(message.id);
           this.modelAnswered();
         } catch (error) {
           // What follows in its chat waits for it, or a correction would be read before what
@@ -256,19 +271,22 @@ export class FamilyService {
           // corrected text will be analysed on the next pass.
           held.add(group.id);
           if (error instanceof StaleMessage) continue;
-          failures.push(error);
+          failures.set(message.id, error);
           // Nobody is read ahead of it while the model is away, so when it comes back everything
           // is still read in order.
-          if (await this.modelAway(error, now)) break;
+          if (await this.modelAway(error, clock())) break;
           // One the model can never read must not silence its chat, so the wait ends after three
           // failures. From then on it is tried ever more rarely, up to once an hour: each try is
           // paid for.
-          const faults = (before?.faults ?? 0) + 1, waited = faults >= 3;
-          this.failed.set(message.id, { faults, retryAt: waited ? now + Math.min(3600, this.config.alertPollSeconds * 2 ** (faults - 3)) * 1000 : 0 });
-          if (waited) held.delete(group.id);
+          const faults = (this.failed.get(message.id)?.faults ?? 0) + 1, waited = faults >= 3;
+          this.failed.set(message.id, { faults, retryAt: waited ? clock() + Math.min(3600, this.config.alertPollSeconds * 2 ** (faults - 3)) * 1000 : 0 });
+          // A model that gave no answer and is there now may have come back this very moment:
+          // it is asked again before anyone else is read.
+          if (!waited && silent(error)) tried.delete(message.id);
+          if (waited || silent(error)) held.delete(group.id);
         }
       }
-      if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');
+      if (failures.size) throw new AggregateError(failures.values(), 'One or more group analyses failed');
     } finally { this.analyzing = false; }
   }
   /**
@@ -278,7 +296,7 @@ export class FamilyService {
    */
   async modelAway(error: unknown, now = Date.now()) {
     const known = this.store.get<number | null>('model:failingSince', null) !== null;
-    if (!known && !(error instanceof ModelUnavailable) && !(error instanceof Error && error.name === 'TimeoutError')) return false;
+    if (!known && !silent(error)) return false;
     try { await this.model.searchTerms('проверка связи'); } catch {
       if (!known) this.store.set('model:failingSince', now);
       return true;

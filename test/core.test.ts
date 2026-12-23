@@ -1073,8 +1073,9 @@ test('messages of one second are read in the order they arrived, in one chat or 
   assert.deepEqual(store.pending(chats, 3).map(m => m.external_id), ['hello', 'm1', 'm2'], 'one from each chat first');
   store.close();
 });
-test('a message a working server always fails on holds its chat for three passes', async () => {
-  for (const error of [new ModelUnavailable('HTTP 500'), new DOMException('timed out', 'TimeoutError'), new Error('HTTP 400')]) {
+test('a message a working server always fails on holds its chat for three tries', async () => {
+  // No answer at all is asked for again at once, a bad one on the next pass.
+  for (const [error, passes] of [[new ModelUnavailable('HTTP 500'), 1], [new DOMException('timed out', 'TimeoutError'), 1], [new Error('HTTP 400'), 3]] as const) {
     const read: string[] = [];
     const { service, store } = setup({ analyze: async messages => {
       read.push(messages[0]!.external_id);
@@ -1082,7 +1083,7 @@ test('a message a working server always fails on holds its chat for three passes
       return { overview: '', memories: [], findings: [] };
     } });
     service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
-    for (let pass = 0; pass < 3; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
+    for (let pass = 0; pass < passes; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
     assert.deepEqual(read, ['bad', 'bad', 'bad', 'next'], error.message);
     assert.equal(store.get('model:failingSince', null), null, 'and is not an outage');
     store.close();
@@ -1386,6 +1387,20 @@ test('a post edited later is not context for what was said before the edit', asy
   service.ingest([fixture('last', { timestamp: now - 30000 })]);
   await service.analyzePending(now);
   assert.deepEqual(seen, [['reply'], ['other'], ['(reply)', 'post'], ['(reply)', '(post)', 'last']]);
+  store.close();
+});
+test('edits delivered while this machine\'s clock runs behind all apply, and one from a clock ahead is as old as its delivery', async t => {
+  const { service, store } = setup();
+  const stored = () => ({ ...store.db.prepare('SELECT text,edited_at FROM messages').get() });
+  t.mock.timers.enable({ apis: ['Date'], now });
+  service.ingest([fixture('a', { timestamp: now - 600000 })]);
+  editBy(service, 'a', now - 480000, 'ראשון');
+  // Back from a power cut, before the clock is synchronised.
+  t.mock.timers.setTime(now - 900000);
+  editBy(service, 'a', now - 300000, 'שני'); assert.deepEqual(stored(), { text: 'שני', edited_at: now - 300000 });
+  t.mock.timers.setTime(now);
+  editBy(service, 'a', now + 86400000, 'שלישי', now - 200000); assert.deepEqual(stored(), { text: 'שלישי', edited_at: now - 200000 });
+  editBy(service, 'a', now - 100000, 'רביעי'); assert.equal(stored().text, 'רביעי', 'which does not shut out the next one');
   store.close();
 });
 test('an edit from a clock running behind still applies, and is no older than its message', () => {

@@ -325,8 +325,8 @@ export class WhatsApp {
       const protocol = content?.protocolMessage;
       if (protocol?.key?.id && protocol.editedMessage) {
         const edited = extractText(protocol.editedMessage);
-        // When it was edited, not when the edit was delivered.
-        if (edited) this.edit(chatId, protocol.key.id, edited.text, Number(protocol.timestampMs) / 1000 || message.messageTimestamp);
+        // When it was edited, not when the edit was delivered, unless the sender's clock is ahead.
+        if (edited) this.edit(chatId, protocol.key.id, edited.text, Math.min(Number(protocol.timestampMs) / 1000 || Infinity, Number(message.messageTimestamp) || Infinity));
         continue;
       }
       if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, '[Сообщение удалено]', message.messageTimestamp, true); continue; }
@@ -365,7 +365,7 @@ export class WhatsApp {
   private edit(chatId: string, externalId: string, text: string, seconds: unknown, deleted = false) {
     if (!this.service.chatIds.includes(chatId)) return;
     // An edit without a usable time of its own is as old as its arrival.
-    const sent = Number(seconds) * 1000, at = sent > 0 && sent <= Date.now() ? sent : Date.now();
+    const sent = Number(seconds) * 1000, at = sent > 0 && Number.isFinite(sent) ? sent : Date.now();
     // The revision bump is what stops an analysis already running against the old text from
     // completing this row: it claimed a revision that no longer exists. A deletion settles.
     // Only an edit that changes the text is a new revision. WhatsApp can redeliver the same
