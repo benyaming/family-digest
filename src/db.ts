@@ -17,8 +17,6 @@ function wording(said: string, kind: string, attachment?: { state: AttachmentSta
   if (attachment.state === 'wordless') return caption || (voice ? SILENCE : PHOTO);
   return [caption, `${voice ? VOICE_WORDS : PICTURE_WORDS}\n${attachment.text}`].filter(Boolean).join('\n');
 }
-/** For how long after an attachment read late what was said under it is told with it. */
-export const LATE_HOURS = 24;
 const PARTICLES = ['ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש'];
 // Hebrew attaches the article and prepositions to the word, so "אישורים" and "האישורים"
 // are unrelated FTS tokens and a prefix search cannot reach backwards past the ה. Search
@@ -158,16 +156,13 @@ export class Store {
   }
   /**
    * What was said in a period, and what was said before it but is news all the same: with `after`,
-   * what arrived later than that row, and with `readAfter`, an attachment read later than that moment,
-   * with what was said under it: a trip may have been called off there.
+   * what arrived later than that row, and with `readAfter`, an attachment read later than that moment.
    */
   messages(from: number, to: number, chats: string[], limit = 20001, after = Number.MAX_SAFE_INTEGER, readAfter = Number.MAX_SAFE_INTEGER): Message[] {
     if (!chats.length) return [];
-    return this.db.prepare(`WITH late AS MATERIALIZED (SELECT chat_id,coalesce(edited_at,timestamp) said FROM attachments JOIN messages ON id=message_id WHERE state='read' AND read_at>?)
-      SELECT m.*,a.state attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id
-      WHERE m.timestamp<? AND (m.timestamp>=? OR (m.historical=0 AND (m.rowid>? OR EXISTS (
-        SELECT 1 FROM late WHERE late.chat_id=m.chat_id AND coalesce(m.edited_at,m.timestamp) BETWEEN said AND said+${LATE_HOURS * 3600000})))) AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY m.timestamp,m.rowid LIMIT ?`)
-      .all(readAfter, to, from, after, ...chats, limit) as unknown as Message[];
+    return this.db.prepare(`SELECT m.*,a.state attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id
+      WHERE m.timestamp<? AND (m.timestamp>=? OR (m.rowid>? AND m.historical=0) OR (a.state='read' AND a.read_at>?)) AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY m.timestamp,m.rowid LIMIT ?`)
+      .all(to, from, after, readAfter, ...chats, limit) as unknown as Message[];
   }
   /** The attachment of a kind to try next: those not tried yet first, then those whose time to try again has come. */
   nextAttachment(kind: string, chats: string[], now = Date.now()) {
@@ -196,13 +191,15 @@ export class Store {
     });
   }
   /**
-   * What was said after a message and has been read already, the newest of it: the message was
-   * delivered late, or its attachment took long to read, and it may have been called off since.
+   * What was said after a message and has been read already: the message was delivered late, or
+   * its attachment took long to read, and it may have been called off since. Of more than a busy
+   * day only both ends are given: "Cancelled, sorry!" stands right under what it calls off, and
+   * what comes days later has to name it, and so was understood when it was read.
    */
   saidAfter(message: Message) {
     const rows = this.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND analyzed=1 AND historical=0 AND text NOT IN (?,?,?) AND coalesce(edited_at,timestamp)>?
-      ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 60`).all(message.chat_id, message.id, DELETED, PHOTO, SILENCE, saidAt(message)) as unknown as Message[];
-    return rows.reverse().map(m => ({ ...m, text: m.text.slice(0, 400) }));
+      ORDER BY coalesce(edited_at,timestamp),rowid`).all(message.chat_id, message.id, DELETED, PHOTO, SILENCE, saidAt(message)) as unknown as Message[];
+    return rows.filter((_, i) => i < 60 || i >= rows.length - 60).map(m => ({ ...m, text: m.text.slice(0, 1000) }));
   }
   /** Gives up on attachments nobody could read for so long that they are no longer to be had. */
   expireAttachments(before: number) { this.db.prepare("UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND received_at<?").run(before); }

@@ -175,9 +175,15 @@ export class FamilyService {
       const selected = messages.filter(m => m.chat_id === group.id);
       if (!selected.length) continue;
       const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
-      for (const chunk of chunkMessages(selected, this.config.chunkCharacters)) {
+      // What was said before the period is read by itself, with what was said since: a trip may
+      // have been called off in a message that an earlier digest has told.
+      const late = selected.filter(m => m.timestamp < from), current = selected.filter(m => m.timestamp >= from);
+      for (const chunk of [...chunkMessages(late, this.config.chunkCharacters), ...chunkMessages(current, this.config.chunkCharacters)]) {
         if (!this.chatIds.includes(group.id)) break;
-        const analysis = await this.model.analyze(chunk, this.context(group, to));
+        const own = new Set(chunk.map(m => m.id));
+        const since = chunk[0]!.timestamp < from ? this.store.saidAfter(chunk[0]!).filter(m => !own.has(m.id)) : [];
+        const analysis = await this.model.analyze(chunk, this.context(group, to), [], since);
+        analysis.findings = analysis.findings.filter(f => f.sources.some(id => own.has(id)));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
         note.overviews.push(analysis.overview);
         note.findings.push(...analysis.findings.map(({ title, detail, actionable, dueAt }) => ({ title, detail, actionable, dueAt })));
@@ -329,8 +335,8 @@ export class FamilyService {
    * More of what parents say about a matter they raised. It is news again only as an
    * emergency: the first one while nobody has answered, or one that follows an answer.
    */
-  private talk(finding: Finding, event: FamilyEvent) {
-    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' || !event.urgent));
+  private talk(finding: Finding, event: FamilyEvent, at: number) {
+    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' ? at >= event.saidAt : !event.urgent));
   }
   /** Staff speaking for the first time to what parents raised. */
   private answers(finding: Finding, event: FamilyEvent) { return finding.basis !== 'report' && event.basis === 'report'; }
@@ -435,7 +441,7 @@ export class FamilyService {
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail, ...late], urgent);
     }
     for (const event of this.toldFor(events, audience)) {
-      if (this.talk(finding, event)) continue;
+      if (this.talk(finding, event, at)) continue;
       const answer = this.answers(finding, event);
       const emergency = finding.basis === 'report' && event.basis !== 'announcement';
       const whole = answer || emergency;

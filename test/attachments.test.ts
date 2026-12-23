@@ -4,7 +4,7 @@ import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import { getMediaKeys, proto } from '@whiskeysockets/baileys';
 import { AttachmentReader, AttachmentRefused, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
 import { loadEnv } from '../src/config.js';
-import { DELETED, LATE_HOURS, UNREAD_PICTURE, UNREAD_VOICE } from '../src/db.js';
+import { DELETED, UNREAD_PICTURE, UNREAD_VOICE } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
 import { Scheduler } from '../src/scheduler.js';
 import { ModelUnavailable, type Message } from '../src/types.js';
@@ -201,14 +201,16 @@ test('what counts as said since', () => {
     env.store.close();
   }
 });
-test('a cancellation is found among many messages said since', () => {
-  const env = setup();
-  post(env, 'a', { timestamp: now - day });
-  env.service.ingest(Array.from({ length: 80 }, (_, i) => fixture(`m${i}`, { timestamp: now - day + i + 1, text: 'я'.repeat(500) })));
-  env.store.db.prepare("UPDATE messages SET analyzed=1 WHERE external_id<>'a'").run();
-  const since = env.store.saidAfter(row(env.store, 'a') as unknown as Message);
-  assert.deepEqual([since.length, since[0]!.external_id, since.at(-1)!.external_id, since[0]!.text.length], [60, 'm20', 'm79', 400]);
-  env.store.close();
+test('of very much said since both ends are given', () => {
+  for (const [count, expected] of [[120, 120], [121, 120]] as const) {
+    const env = setup();
+    post(env, 'a', { timestamp: now - day });
+    env.service.ingest(Array.from({ length: count }, (_, i) => fixture(`m${i}`, { timestamp: now - day + i + 1, text: 'я'.repeat(1500) })));
+    env.store.db.prepare("UPDATE messages SET analyzed=1 WHERE external_id<>'a'").run();
+    const since = env.store.saidAfter(row(env.store, 'a') as unknown as Message), names = since.map(m => m.external_id);
+    assert.deepEqual([since.length, names[0], names.at(-1), since[0]!.text.length, names.includes('m60')], [expected, 'm0', `m${count - 1}`, 1000, count === 120]);
+    env.store.close();
+  }
 });
 test('an edit of what was said since has the attachment read anew', async () => {
   const seen: string[][] = [];
@@ -243,22 +245,6 @@ test('the model is told what was said since only when there is something, and no
   assert.ok(bodies.every(b => !b.messages[1]!.content.includes('attachment')));
   env.store.close();
 });
-test('a finding that rests only on what was said since is dropped beside one that does not', async () => {
-  const env = setup();
-  post(env, 'a');
-  const [message] = env.store.pending([group]), since = { ...message!, id: 'since' };
-  const finding = (title: string, ...sources: string[]) => ({ ...analysis([message!]).findings[0]!, title, sources });
-  for (const [name, findings, expected] of [
-    ['one of each', [finding('new', message!.id), finding('old', 'since')], ['new']],
-    ['resting on both', [finding('both', message!.id, 'since')], ['both']],
-    ['nothing else', [finding('old', 'since')], ['old']],
-  ] as const) {
-    const model = new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: '', llmModel: 'mock', llmJsonMode: true }, (async () =>
-      Response.json({ choices: [{ message: { content: JSON.stringify({ overview: '', findings, memories: [] }) }, finish_reason: 'stop' }] })) as typeof fetch);
-    assert.deepEqual((await model.analyze([message!], {}, [], [since])).findings.map(f => f.title), expected, name);
-  }
-  env.store.close();
-});
 test('a long picture is cut to stay in the context, a long text is not kept', async () => {
   const env = watching();
   for (const [name, kind, at] of [['picture', 'image', 3], ['text', 'text', 2]] as const) env.store.insert(fixture(name, { kind, text: name + 'я'.repeat(3000), timestamp: now - at * minute }), now);
@@ -286,22 +272,28 @@ test('an attachment read after a digest is in the next one, once', async () => {
     env.store.close();
   }
 });
-test('what was said under an attachment read late is in the digest with it', async () => {
-  const batches: string[][] = [];
-  const env = setup({ analyze: async (messages: Message[]) => { batches.push(messages.map(m => m.external_id)); return analysis(messages); } },
-    { groups: [{ id: group, name: 'Класс' }, { id: other, name: 'Кружок' }] });
-  const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z'), said = due - (LATE_HOURS + 1) * hour;
-  await scheduler.tick(said - hour);
-  const late = post(env, 'late', { timestamp: said }, said);
-  env.service.ingest([['before', -1], ['cancelled', 1], ['last', LATE_HOURS * hour], ['after', LATE_HOURS * hour + 1]].map(([id, after]) =>
-    fixture(String(id), { timestamp: said + Number(after) })));
-  env.service.ingest([fixture('elsewhere', { chatId: other, timestamp: said + 1 }), fixture('history', { timestamp: said + 2, historical: true })]);
+test('a digest reads a late attachment with what was said since, and tells none of that again', async () => {
+  const calls: { read: string[]; later: string[] }[] = [];
+  const env = setup({ analyze: async (messages, _context, _earlier, later = []) => {
+    calls.push({ read: messages.map(m => m.external_id), later: later.map(m => m.external_id) });
+    const old = later.map(m => ({ ...analysis([m]).findings[0]!, title: `повтор ${m.external_id}` }));
+    return { ...analysis(messages), findings: [...analysis(messages).findings, ...old] };
+  } });
+  const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z');
+  await scheduler.tick(due - 3 * day);
+  const late = post(env, 'late', { timestamp: due - 2 * day - hour }, due - 2 * day);
+  const say = (id: string, at: number) => { env.service.ingest([fixture(id, { timestamp: at })]); env.store.markAnalyzed([String(row(env.store, id).id)]); };
+  say('before', due - 2 * day - 2 * hour); say('cancelled', due - day - hour);
+  await scheduler.tick(due - 2 * day); await scheduler.tick(due - day);
+  calls.length = 0;
+  env.store.finishAttachment(late, 'read', words, due - hour);
+  say('today', due - minute);
   await scheduler.tick(due);
-  batches.length = 0;
-  env.store.finishAttachment(late, 'read', words, due + hour);
+  assert.deepEqual(calls, [{ read: ['late'], later: ['cancelled', 'today'] }, { read: ['today'], later: [] }]);
+  const text = String(env.store.db.prepare('SELECT text FROM outbox ORDER BY rowid DESC LIMIT 1').get()!.text);
+  assert.match(text, /экскурсии/); assert.doesNotMatch(text, /повтор/);
   await scheduler.tick(due + day);
-  await scheduler.tick(due + 2 * day);
-  assert.deepEqual(batches, [['late', 'cancelled', 'last']]); env.store.close();
+  assert.equal(calls.length, 2); env.store.close();
 });
 test('an attachment read while one digest is written is in the other, and in the next of the first', async () => {
   const batches: string[] = [];
@@ -340,6 +332,24 @@ test('a digest counts only the attachments that stayed unread', async () => {
   env.service.ingest([fixture('video', { kind: 'video', text: 'ролик' })]);
   assert.match((await env.service.summarize(now - day, now)).text, /Вложений не прочитано: 5/);
   env.store.close();
+});
+test('an emergency heard late is not news once staff has answered it, and one said after the answer is', async () => {
+  for (const [name, minutes, expected] of [['said before the answer', 10, 0], ['said after it', 1, 1]] as const) {
+    const env = setup({ analyze: async (messages, context) => {
+      const result = analysis(messages), staff = messages[0]!.external_id === 'answer';
+      Object.assign(result.findings[0]!, { title: 'Дети заперты во дворе', priority: 'urgent', basis: staff ? 'announcement' : 'report' });
+      const known = (context as { knownEvents?: { id: string }[] }).knownEvents ?? [];
+      result.findings[0]!.event = known[0]?.id ?? null;
+      return result;
+    } });
+    env.service.ingest([fixture('report', { timestamp: now - 20 * minute }), fixture('answer', { timestamp: now - 5 * minute })]);
+    await env.service.analyzePending(now);
+    env.store.db.prepare('UPDATE outbox SET sent_at=1').run();
+    env.store.finishAttachment(post(env, 'voice', { ...voice, timestamp: now - minutes * minute }), 'read', words, now);
+    await env.service.analyzePending(now);
+    assert.equal(env.store.db.prepare("SELECT count(*) n FROM outbox WHERE sent_at IS NULL AND chat_id='111'").get()!.n, expected, name);
+    env.store.close();
+  }
 });
 test('only an alert from a voice message says that it may be misheard', async () => {
   const line = 'Из голосового сообщения: время и имена могли расслышаться неверно.';
