@@ -65,7 +65,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, occurrence INTEGER NOT NULL, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL,
+        id INTEGER PRIMARY KEY AUTOINCREMENT, occurrence INTEGER NOT NULL, title TEXT NOT NULL, told TEXT NOT NULL, children TEXT NOT NULL, chats TEXT NOT NULL,
         basis TEXT NOT NULL, urgent INTEGER NOT NULL, due_at INTEGER, said_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
@@ -189,22 +189,21 @@ export class Store {
       value=excluded.value,confirmed=excluded.confirmed,sources=excluded.sources,updated_at=excluded.updated_at
       WHERE excluded.confirmed=1 OR memory.confirmed=0`).run(key, value, +confirmed, JSON.stringify(sources), now);
   }
-  /** What the parents already know and might hear about again, most recently touched first. */
   /**
    * What can still be repeated, changed or called off: told or mentioned within two weeks, not
    * yet past, or still queued. The limit only bounds the prompt; it is several times what a
    * family's groups produce in two weeks, and what is queued or ahead comes first.
    */
   openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
-    return this.db.prepare(`SELECT id,occurrence,title,told,children,basis,urgent,due_at dueAt,said_at saidAt FROM events
+    return this.db.prepare(`SELECT id,occurrence,title,told,children,chats,basis,urgent,due_at dueAt,said_at saidAt FROM events
       WHERE updated_at>? OR due_at>? OR id IN (${Store.queuedEvents}) ORDER BY id IN (${Store.queuedEvents}) DESC, coalesce(due_at>?,0) DESC, updated_at DESC, id DESC LIMIT ?`)
-      .all(now - 14 * 86400000, now - 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)) })) as unknown as FamilyEvent[];
+      .all(now - 14 * 86400000, now - 86400000, now - 86400000, limit).map(row => ({ ...row, urgent: !!row.urgent, children: JSON.parse(String(row.children)), chats: JSON.parse(String(row.chats)) })) as unknown as FamilyEvent[];
   }
   private static queuedEvents = 'SELECT event_id FROM outbox WHERE sent_at IS NULL AND event_id IS NOT NULL';
   /** Without an occurrence the event is the first of its own. */
   addEvent(event: Omit<FamilyEvent, 'id' | 'occurrence'> & { occurrence?: number }, now = Date.now()): number {
-    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,basis,urgent,due_at,said_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), event.basis, +event.urgent, event.dueAt, event.saidAt, now).lastInsertRowid);
+    const id = Number(this.db.prepare('INSERT INTO events(occurrence,title,told,children,chats,basis,urgent,due_at,said_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(event.occurrence ?? 0, event.title, event.told, JSON.stringify(event.children), JSON.stringify(event.chats), event.basis, +event.urgent, event.dueAt, event.saidAt, now).lastInsertRowid);
     if (!event.occurrence) this.db.prepare('UPDATE events SET occurrence=id WHERE id=?').run(id);
     return id;
   }

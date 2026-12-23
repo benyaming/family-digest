@@ -25,6 +25,8 @@ if (existsSync(outPath)) throw new Error(`${outPath} already exists`);
 const from = Date.parse(fromText), to = Date.parse(toText);
 if (!Number.isFinite(from) || !Number.isFinite(to)) throw new Error('FROM and TO must be dates');
 
+// OUT holds the family's messages, like the database of the service.
+process.umask(0o077);
 const history = new DatabaseSync(historyPath, { readOnly: true });
 const store = new Store(outPath);
 const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE } = process.env;

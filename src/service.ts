@@ -81,10 +81,13 @@ export class FamilyService {
     return { now: new Date(now).toISOString(), timezone: this.config.timezone, language: this.config.language,
       family: this.family, group, confirmedMemory: this.store.memories().slice(0, 50), alertRules: this.config.alertRules };
   }
-  /** Read for every message, so what one has told is known when the next is read. */
+  /**
+   * Read for every message, so what one has told is known when the next is read. Turning a
+   * group off keeps its words from the model from then on, in what was told as well.
+   */
   private knownEvents(now: number) {
-    const occurrences = new Map<string, FamilyEvent[]>();
-    for (const e of this.store.openEvents(now)) occurrences.set(`e${e.occurrence}`, [...(occurrences.get(`e${e.occurrence}`) ?? []), e]);
+    const occurrences = new Map<string, FamilyEvent[]>(), chats = this.chatIds;
+    for (const e of this.store.openEvents(now)) if (e.chats.every(id => chats.includes(id))) occurrences.set(`e${e.occurrence}`, [...(occurrences.get(`e${e.occurrence}`) ?? []), e]);
     return occurrences;
   }
   /** Whose parents a group speaks to. One with nobody assigned speaks to the whole family. */
@@ -339,7 +342,7 @@ export class FamilyService {
       // In its own words, even when another child's parents know: that class may have been
       // asked for less, or for more.
       const children = events.length ? untold : audience;
-      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, dueAt,
+      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, chats: [group.id], dueAt,
         basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt: at }, now);
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
     }
@@ -356,7 +359,7 @@ export class FamilyService {
       // this group speaks for go on with an event of their own, and the others keep theirs.
       const children = !audience.length ? event.children : event.children.length ? event.children.filter(child => audience.includes(child)) : audience;
       const others = event.children.filter(child => !children.includes(child));
-      const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children,
+      const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children, chats: [...new Set([...event.chats, group.id])],
         dueAt: dueAt ?? event.dueAt,
         // An emergency reopens what was answered: the next answer is awaited, and told.
         basis: answer ? 'answered' : emergency ? 'report' : event.basis,

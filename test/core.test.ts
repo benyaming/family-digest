@@ -1087,6 +1087,27 @@ test('a message the server always refuses holds its chat for an hour, not for th
   assert.equal(passes, 60, 'one a minute');
   store.close();
 });
+test('a group turned off takes its words out of what the model is shown, wherever they went', async () => {
+  const seen = new Map<string, string>();
+  const { service, store } = script({ a: () => [{ title: 'Секрет А', detail: 'Только из первой группы.' }],
+    b: () => [{ title: 'Собрание', detail: 'Только из второй группы.', eventKey: 'meeting' }],
+    more: () => [{ event: 'e2', title: 'Собрание перенесено', changed: ['time'], change: 'Дополнение первой группы.' }],
+    c: () => [], d: () => [], e: () => [] }, { groups: [{ id: group, name: 'Класс', children: ['А'] }, { id: second, name: 'Кружок', children: ['А'] }], family: [{ name: 'А', context: '' }] });
+  const analyze = service.model.analyze.bind(service.model);
+  service.model.analyze = (messages, context, earlier) => { seen.set(messages[0]!.external_id, JSON.stringify(knownOf(context))); return analyze(messages, context, earlier); };
+  const all = service.groups;
+  await read(service, 'a'); await read(service, 'b', { chatId: second });
+  service.setGroups(all.filter(g => g.id === second));
+  await read(service, 'c', { chatId: second });
+  assert.match(seen.get('c')!, /второй группы/); assert.doesNotMatch(seen.get('c')!, /Секрет|первой группы/);
+  // The first group's words joined the second's event: it can no longer be shown either.
+  service.setGroups(all); await read(service, 'more');
+  service.setGroups(all.filter(g => g.id === second)); await read(service, 'd', { chatId: second });
+  assert.equal(seen.get('d'), '[]');
+  service.setGroups(all); await read(service, 'e');
+  for (const back of [/Секрет А/, /Дополнение первой группы/]) assert.match(seen.get('e')!, back, 'and is back with the group');
+  store.close();
+});
 test('an old post edited today is read; one left as it was is not', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
@@ -1489,7 +1510,7 @@ test('an unreadable change is still a change, and an absent one is not', () => {
 });
 test('retention keeps an event while its notice is queued or its day is ahead', () => {
   const store = new Store(':memory:'), old = now - 40 * 86400000;
-  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false, saidAt: old }, old);
+  const add = (title: string, dueAt: number | null) => store.addEvent({ title, told: '', children: [], chats: [], dueAt, basis: 'announcement', urgent: false, saidAt: old }, old);
   const queued = add('queued', null); add('ahead', now + 86400000); add('over', now - 5 * 86400000); add('undated', null);
   store.enqueue('k', '111', 'text', false, false, old, 'HTML', queued);
   store.prune(30, now);
@@ -1499,7 +1520,7 @@ test('retention keeps an event while its notice is queued or its day is ahead', 
 });
 test('the event limit never hides what is queued or still ahead', () => {
   const store = new Store(':memory:');
-  const add = (title: string, dueAt: number | null, at: number) => store.addEvent({ title, told: '', children: [], dueAt, basis: 'announcement', urgent: false, saidAt: at }, at);
+  const add = (title: string, dueAt: number | null, at: number) => store.addEvent({ title, told: '', children: [], chats: [], dueAt, basis: 'announcement', urgent: false, saidAt: at }, at);
   store.enqueue('k', '111', 'text', false, false, now, 'HTML', add('queued', null, now - 5000)); add('ahead', now + 86400000, now - 4000);
   for (let i = 0; i < 5; i++) add(`recent ${i}`, null, now - i);
   assert.deepEqual(store.openEvents(now, 3).map(e => e.title), ['queued', 'ahead', 'recent 0']);

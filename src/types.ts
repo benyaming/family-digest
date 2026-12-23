@@ -53,10 +53,11 @@ export type Digest = z.infer<typeof digestSchema>;
  * What the parents were told about one occurrence for these children, in full. Children who
  * were told different things about the same occurrence have an event each. A "report" is a
  * matter parents raised themselves, "answered" once staff has spoken to it. saidAt is when
- * the newest message behind it was written, not when it was read.
+ * the newest message behind it was written, not when it was read. chats are the groups whose
+ * messages are in the text.
  */
 export interface FamilyEvent {
-  id: number; occurrence: number; title: string; told: string; children: string[]; dueAt: number | null; saidAt: number;
+  id: number; occurrence: number; title: string; told: string; children: string[]; chats: string[]; dueAt: number | null; saidAt: number;
   basis: 'announcement' | 'report' | 'answered'; urgent: boolean;
 }
 export const factsSchema = z.object({ facts: z.array(z.object({ key: z.string().min(1).max(120), value: z.string().min(1).max(600) })).max(12) });

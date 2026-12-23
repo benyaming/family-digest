@@ -171,7 +171,7 @@ Your direct chat needs no extra configuration: a private chat's ID is your own u
 
 **Add a child.** *Дети → ➕ Добавить ребёнка*, then send the name. Tap the child to add a description — class, teacher, activities — which makes the digests noticeably better.
 
-**Attach groups.** *Группы* lists what WhatsApp reports, re-read each time you open it. Tap a group and the bot asks whose messages these are; tap the child and it starts analysing. Tapping a group you already follow offers a comment, a different child, or turning it off.
+**Attach groups.** *Группы* lists what WhatsApp reports, re-read each time you open it. Tap a group and the bot asks whose messages these are; tap the child and it starts analysing. Tapping a group you already follow offers a comment, a different child, or turning it off. Once a group is off, its messages and the alerts they led to are no longer sent to the model, so the same notice from another group alerts once more. Facts you confirmed stay until `/forget`.
 
 **Tell it about a group.** Tap *📝 Комментарий* and reply in plain words — "важное пишет учительница Рина, физкультура по вторникам". The note is yours, so it is trusted and goes to the model with every analysis of that group, and it outranks the general alert rules both ways: what you call irrelevant is not alerted, and in a group you call always important, anything asked of parents or children is. The bot also shows what it understood from the note and offers *✅ Сохранить факты*; those are the *model's* reading of your words, so they stay out of the prompt until you tap. This is the same rule that governs facts picked out of ordinary messages, which you review with `/candidates`.
 
