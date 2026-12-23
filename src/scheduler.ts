@@ -1,5 +1,14 @@
 import { CronExpressionParser } from 'cron-parser';
-import type { FamilyService } from './service.js';
+import { isQuiet, type FamilyService } from './service.js';
+// The days of Yom Tov as they are kept in Israel, by their civil date.
+const YOM_TOV = new Set(['1 Tishri', '2 Tishri', '10 Tishri', '15 Tishri', '22 Tishri', '15 Nisan', '21 Nisan', '6 Sivan']);
+const hebrewDate = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'long' });
+/** Whether a day is Shabbat or Yom Tov, or the day before one. */
+export function isRestDay(at: number, timezone: string) {
+  // Noon of the civil date in UTC, so that the next day is 24 hours later whatever the clocks do.
+  const noon = Date.parse(`${new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(at)}T12:00:00Z`);
+  return [noon, noon + 86400000].some(day => new Date(day).getUTCDay() === 6 || YOM_TOV.has(hebrewDate.format(day)));
+}
 export function nextRun(cron: string, timezone: string, after: number) {
   return CronExpressionParser.parse(cron, { tz: timezone, currentDate: new Date(after) }).next().getTime();
 }
@@ -24,9 +33,16 @@ export class Scheduler {
         const signature = `${schedule.cron}:${config.timezone}`;
         let state = store.get<{ signature: string; next: number; from: number; seen?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
         if (state.signature !== signature) state = { ...state, signature, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
+        const from = state.from || now - config.initialDigestHours * 3600000;
+        if (now >= state.next && config.skipRestDays) {
+          // One written in quiet hours is sent when they end, and that may be on a rest day.
+          let sent = now;
+          while (isQuiet(config, sent)) sent += 900000;
+          // What it would have covered goes into the next one.
+          if (isRestDay(sent, config.timezone)) state = { ...state, from, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
+        }
         store.set(key, state);
         if (now < state.next || now < state.retryAt) continue;
-        const from = state.from || now - config.initialDigestHours * 3600000;
         // WhatsApp may deliver a message days after it was said. What arrives after this digest
         // belongs to the next one, whenever it was said.
         const seen = store.lastArrived(), next = nextRun(schedule.cron, config.timezone, now);

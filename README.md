@@ -7,7 +7,7 @@ This is a working first version, with automated integration tests. Connecting yo
 ## What you can do
 
 - Request `/summary 24h`, `/summary 7d`, or `/summary 48h Название группы`. A digest lists what there is to do (**Сделать**), then a line or two for each group with something else worth knowing (**В группах**), and counts attachments it could not read.
-- Receive a scheduled Russian digest, initially at **20:00 in Asia/Hebron**. Add multiple schedules if you prefer a morning and evening digest.
+- Receive a scheduled Russian digest, initially at **20:00 in Asia/Hebron**. Add multiple schedules if you prefer a morning and evening digest. None is sent on Fridays and Saturdays, nor on Jewish holidays (as kept in Israel) and the days before them; the next one covers those days too. Alerts keep coming. Set `skipRestDays` to `false` in `config.json` for a digest every day, or for a schedule of Fridays only.
 - Receive separate alerts for actionable cancellations, pickup changes, safety notices, and nearby deadlines. Routine conversation goes into summaries. Normal notifications wait through quiet hours, initially 22:00–07:00; urgent notices and replies to your commands bypass them.
 - Hear about each thing once, across all groups. Follow-up talk, reminders and the same notice forwarded elsewhere stay silent; a change of time, place or date, a cancellation or a new requirement is sent as just the change. A notice already known that turns up in another child's group is sent once as «Также …». Everything one post asks for is one message. An open question is not an alert. Something parents raise among themselves is sent when it starts and once more when staff answers it; what they add in between waits for the digest, unless it becomes an emergency.
 - Ask `/ask Когда экскурсия и что нужно взять?`, or type a question in Russian. The assistant creates Hebrew search terms, retrieves original messages, and answers from them. Alerts, digests and answers carry no quotes or message IDs.
@@ -199,6 +199,7 @@ Selected groups live in the database, so `config.json` is only a seed plus optio
     }
   ],
   "digests": [{ "name": "evening", "cron": "0 20 * * *" }],
+  "skipRestDays": true,
   "quietHours": { "start": 22, "end": 7 },
   "retentionDays": 0
 }

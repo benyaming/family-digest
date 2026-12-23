@@ -4,6 +4,7 @@
   "family": [],
   "groups": [],
   "digests": [{ "name": "evening", "cron": "0 20 * * *" }],
+  "skipRestDays": true,
   "initialDigestHours": 24,
   "alertPollSeconds": 60,
   "alertMaxAgeHours": 336,

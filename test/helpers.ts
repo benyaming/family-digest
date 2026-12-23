@@ -29,6 +29,7 @@ export const digest: Model['digest'] = async notes => ({
 export function setup(overrides: Partial<Model> = {}, config = {}) {
   const store = new Store(':memory:');
   const model: Model = { analyze: async messages => analysis(messages), digest, searchTerms: async () => ['טיול'], extractFacts: async () => ({ facts: [] }), answer: async (_q, messages) => ({ answer: messages.length ? 'Завтра экскурсия.' : 'Недостаточно данных.', sources: messages.map(m => m.id) }), ...overrides };
-  const service = new FamilyService(store, validateConfig({ groups: [{ id: group, name: 'Класс', children: ['Ребёнок'] }], ...config }), model, ['111', '222']);
+  // A digest every day, so that a test may count days without minding which they are.
+  const service = new FamilyService(store, validateConfig({ skipRestDays: false, groups: [{ id: group, name: 'Класс', children: ['Ребёнок'] }], ...config }), model, ['111', '222']);
   return { store, model, service };
 }

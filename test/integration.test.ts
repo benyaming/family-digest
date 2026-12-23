@@ -13,10 +13,10 @@ import { hash } from '../src/db.js';
 // Buttons address a group or a child by identity, never by position in a rendered list.
 const id = (value: string) => hash(value).slice(0, 12);
 import { WhatsApp } from '../src/whatsapp.js';
-import { Scheduler, nextRun } from '../src/scheduler.js';
+import { isRestDay, Scheduler, nextRun } from '../src/scheduler.js';
 import { JsonModel, MAX_MODEL_LIST, MAX_MODEL_RESPONSE_BYTES } from '../src/llm.js';
 import { validateConfig } from '../src/config.js';
-import { setup, fixture, now, group, analysis } from './helpers.js';
+import { setup, fixture, now, group, analysis, reachable } from './helpers.js';
 
 const token = 'test-token-'.repeat(4);
 const telegramEnv = { telegramToken: 'fake-token', telegramChats: ['111', '222'], telegramUsers: ['11', '22'] };
@@ -181,6 +181,58 @@ test('a digest that always fails is skipped after its attempt budget instead of 
   assert.equal(store.stats().pendingDelivery, 2);
   await scheduler.tick(due + 600000);
   assert.equal(store.stats().pendingDelivery, 2); store.close();
+});
+test('Shabbat, holidays and the days before them are days without a digest', () => {
+  for (const [dates, expected] of [
+    // Friday and Saturday; the eve and the day of each holiday, on whatever day of the week it falls.
+    [['2026-12-25', '2026-12-26'], true],
+    [['2027-10-01', '2027-10-02', '2027-10-03', '2026-09-20', '2026-09-21'], true],
+    [['2025-10-06', '2025-10-07', '2025-10-13', '2025-10-14'], true],
+    [['2027-04-21', '2027-04-22', '2027-04-27', '2027-04-28', '2027-06-10', '2027-06-11'], true],
+    // Ordinary days, the days between, the day after, Hanukkah and Purim.
+    [['2026-12-24', '2026-12-27', '2027-10-04', '2026-09-22', '2026-09-27', '2025-10-08', '2025-10-15', '2027-04-25', '2027-04-29', '2027-06-13', '2026-12-06', '2027-03-23'], false],
+  ] as const) for (const date of dates) for (const hour of [-1.5, 9, 20.5]) {
+    // Soon after midnight, by day and late in the evening there, two or three hours ahead of UTC.
+    assert.equal(isRestDay(Date.parse(`${date}T00:00:00Z`) + hour * 3600000, 'Asia/Hebron'), expected, `${date} ${hour}`);
+  }
+});
+test('no digest is sent on a rest day, and the next one covers it', async () => {
+  const evening = (day: number) => Date.parse(`2026-12-${day}T18:00:00Z`), told: string[][] = [];
+  for (const skipRestDays of [true, false]) {
+    told.length = 0;
+    const { service, store } = setup({ analyze: async messages => { told.push(messages.map(m => m.external_id)); return analysis(messages); } }, { skipRestDays });
+    const scheduler = new Scheduler(service);
+    await scheduler.tick(evening(24) - 60000);
+    for (const day of [24, 25, 26, 27, 28]) { service.ingest([fixture(`on${day}`, { timestamp: evening(day) - 60000 })]); await scheduler.tick(evening(day)); }
+    assert.deepEqual(told, skipRestDays ? [['on24'], ['on25', 'on26', 'on27'], ['on28']] : [['on24'], ['on25'], ['on26'], ['on27'], ['on28']]);
+    store.close();
+  }
+});
+test('a digest held up into a rest day, or into the night before one, goes into the next', async () => {
+  const thursday = Date.parse('2026-12-24T18:00:00Z'), hour = 3600000;
+  for (const [back, expected] of [[1, 'thursday'], [2.5, 'sunday'], [5, 'sunday'], [16, 'sunday']] as const) {
+    let down = true;
+    const told: string[][] = [];
+    const { service, store } = setup(reachable(() => down, { analyze: async messages => { told.push(messages.map(m => m.external_id)); return analysis(messages); } }), { skipRestDays: true });
+    const scheduler = new Scheduler(service);
+    await scheduler.tick(thursday - hour);
+    service.ingest([fixture('a', { timestamp: thursday - hour })]);
+    await scheduler.tick(thursday);
+    down = false;
+    for (let at = thursday + back * hour; at < thursday + 72 * hour; at += hour / 2) await scheduler.tick(at);
+    assert.deepEqual(told, expected === 'thursday' ? [['a']] : [], `${back}`);
+    await scheduler.tick(thursday + 72 * hour);
+    assert.deepEqual(told, [['a']], `${back}`); store.close();
+  }
+});
+test('a service first started on a Friday tells of Friday and Saturday too', async () => {
+  const friday = Date.parse('2026-12-25T07:00:00Z'), day = 86400000, told: string[] = [];
+  const { service, store } = setup({ analyze: async messages => { told.push(...messages.map(m => m.external_id)); return analysis(messages); } }, { skipRestDays: true });
+  const scheduler = new Scheduler(service);
+  await scheduler.tick(friday);
+  service.ingest([fixture('friday', { timestamp: friday + 3600000 })]);
+  for (let at = friday; at <= Date.parse('2026-12-27T18:00:00Z'); at += day / 48) await scheduler.tick(at);
+  assert.deepEqual(told, ['friday']); store.close();
 });
 test('cron timezone changes offset correctly across DST', () => {
   assert.equal(nextRun('0 20 * * *', 'Asia/Jerusalem', Date.parse('2026-07-01T00:00:00Z')), Date.parse('2026-07-01T17:00:00Z'));
