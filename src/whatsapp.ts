@@ -3,6 +3,7 @@ import makeWASocket, { BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, 
 import pino from 'pino';
 import type { Logger } from 'pino';
 import type { Store } from './db.js';
+import { heardUntil } from './outage.js';
 import type { FamilyService } from './service.js';
 
 // Transactional session storage: credentials and Signal keys survive container restarts.
@@ -206,8 +207,7 @@ export class WhatsApp {
     if (reconnect) {
       if (wipe) {
         this.stop();
-        this.service.store.db.exec('DELETE FROM wa_auth');
-        this.service.store.set('wa:groups', []);
+        this.forgetSession();
       }
       this.stopping = false;
       this.service.store.set('wa:enabled', true);
@@ -260,12 +260,18 @@ export class WhatsApp {
     this.service.store.set('wa:chatsSynced', true);
     return Object.keys(this.chatMeta()).length;
   }
+  /** The next device linked here is a new one, and has missed what was said since this one was heard. */
+  private forgetSession() {
+    const { store } = this.service;
+    store.set('wa:missedSince', heardUntil(this.service));
+    store.db.exec('DELETE FROM wa_auth');
+    store.set('wa:groups', []);
+  }
   async unlink() {
     this.service.store.set('wa:enabled', false);
     try { await this.socket?.logout(); } catch { /* the link may already be gone; clear local state regardless */ }
     this.stop();
-    this.service.store.db.exec('DELETE FROM wa_auth');
-    this.service.store.set('wa:groups', []);
+    this.forgetSession();
     this.service.store.set('wa:groupsAt', 0);
     this.service.store.set('wa:chatmeta', {});
     this.service.store.set('wa:chatsSynced', false);
@@ -327,7 +333,8 @@ export class WhatsApp {
       const extracted = extractText(content);
       if (!extracted) continue;
       const timestamp = Number(message.messageTimestamp) * 1000;
-      if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > Date.now() + 5 * 60000) continue;
+      // Not checked against this clock: after a power cut it may run behind the server's.
+      if (!Number.isFinite(timestamp) || timestamp <= 0) continue;
       this.service.ingest([{ chatId, externalId, sender: message.pushName || message.key.participant || (message.key.fromMe ? 'Вы' : 'Неизвестный отправитель'), timestamp,
         ...extracted, historical: historical || timestamp < Date.now() - this.service.config.alertMaxAgeHours * 3600000 }]);
       if (!historical) this.backfill(chatId, message.key, timestamp);
@@ -403,8 +410,19 @@ export class WhatsApp {
       handler(...args);
     };
     socket.ev.on('creds.update', live(auth.saveCreds));
-    socket.ev.on('messages.upsert', live(({ messages, type }) => this.receive(messages, type !== 'notify')));
-    socket.ev.on('messaging-history.set', live(({ messages, chats }) => { this.noteChats(chats || []); this.receive(messages, true); }));
+    // Of either type: "append" is what was said while this app was offline, and as new to the
+    // parents as the rest.
+    socket.ev.on('messages.upsert', live(({ messages }) => this.receive(messages, false)));
+    socket.ev.on('messaging-history.set', live(({ messages, chats, syncType }) => {
+      this.noteChats(chats || []);
+      // A device linked again gets what it missed only as history. What was asked for by
+      // backfill(), or shared with a new member, comes as history too and is.
+      const linked = syncType !== undefined && syncType !== null && syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND;
+      const since = linked ? this.service.store.get<number | null>('wa:missedSince', null) : null;
+      const missed = (message: WAMessage) => since !== null && Number(message.messageTimestamp) * 1000 > since;
+      this.receive(messages.filter(m => !missed(m)), true);
+      this.receive(messages.filter(missed), false);
+    }));
     socket.ev.on('chats.upsert', live(chats => this.noteChats(chats || [])));
     socket.ev.on('chats.update', live(chats => this.noteChats(chats as { id?: string | null; archived?: boolean | null; conversationTimestamp?: unknown }[])));
     socket.ev.on('messages.update', live(updates => {
@@ -418,8 +436,9 @@ export class WhatsApp {
       if (this.stopping || socket !== this.socket) return;
       if (update.qr) { this.qr = { value: update.qr, at: Date.now() }; this.status('scan_qr'); }
       if (update.connection === 'open') {
-        this.qr = undefined; this.reconnects = 0; this.status('connected');
+        this.qr = undefined; this.reconnects = 0;
         this.service.store.set('wa:lastConnected', new Date().toISOString());
+        this.status('connected');
         this.service.store.set('wa:workingVersion', version);
         this.service.store.set('wa:lastError', null);
         this.log.info({ version: version.join('.') }, 'WhatsApp connected');

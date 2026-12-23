@@ -8,6 +8,7 @@ import { FamilyService } from './service.js';
 import { Telegram } from './telegram.js';
 import { WhatsApp } from './whatsapp.js';
 import { Scheduler } from './scheduler.js';
+import { watchOutages } from './outage.js';
 import { buildApi } from './api.js';
 
 process.umask(0o077);
@@ -55,11 +56,13 @@ track(telegram.publishCommands());
 track(telegram.poll());
 track(work());
 const workerTimer = setInterval(() => track(work()), config.alertPollSeconds * 1000);
+// On a timer of its own: catching up after an outage keeps the worker busy for a long time.
+const outageTimer = setInterval(() => track((async () => watchOutages(service))()), 60000);
 const deliveryTimer = setInterval(() => track(telegram.deliver()), 2000);
 async function stop() {
   if (stopping) return;
   stopping = true;
-  clearInterval(workerTimer); clearInterval(deliveryTimer);
+  clearInterval(workerTimer); clearInterval(outageTimer); clearInterval(deliveryTimer);
   telegram.stop(); whatsapp.stop();
   // Exit if an external model request fails to settle in the Docker grace period.
   const force = setTimeout(() => process.exit(1), 25000).unref();

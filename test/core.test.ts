@@ -1042,8 +1042,8 @@ test('what follows a message the model failed on waits for it, but not for ever 
   assert.equal(store.stats().pendingAnalysis, 0);
   // One that never succeeds lets the others through on its third pass.
   store.db.prepare('UPDATE messages SET analyzed=0').run(); broken = Infinity;
-  for (const expected of [['moved', 'other'], ['moved'], ['moved', 'back'], ['moved']]) {
-    await assert.rejects(service.analyzePending(now)); assert.deepEqual(read.splice(0), expected);
+  for (const [minute, expected] of [['moved', 'other'], ['moved'], ['moved', 'back'], ['moved']].entries()) {
+    await assert.rejects(service.analyzePending(now + minute * 60000)); assert.deepEqual(read.splice(0), expected);
   }
   store.close();
 });
@@ -1074,17 +1074,19 @@ test('messages of one second are read in the order they arrived, in one chat or 
   assert.deepEqual(store.pending(chats, 3).map(m => m.external_id), ['hello', 'm1', 'm2'], 'one from each chat first');
   store.close();
 });
-test('a message the server always refuses holds its chat for an hour, not for the day', async () => {
+test('a message the server always refuses holds its chat for an hour, once another chat has shown that the model is there', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => {
     read.push(messages[0]!.external_id);
     if (messages[0]!.external_id === 'bad') throw new ModelUnavailable('HTTP 500');
     return { overview: '', memories: [], findings: [] };
-  } });
+  } }, twoChildren);
   service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
-  let passes = 0;
-  while (!read.includes('next')) { passes++; await assert.rejects(service.analyzePending(now)); }
-  assert.equal(passes, 60, 'one a minute');
+  const until = async (id: string, minute: number) => { for (; !read.includes(id); minute++) await assert.rejects(service.analyzePending(now + minute * 60000)); return minute; };
+  for (let minute = 0; minute < 200; minute++) await assert.rejects(service.analyzePending(now + minute * 60000));
+  assert.ok(!read.includes('next'), 'it may still be the model');
+  service.ingest([fixture('elsewhere', { chatId: second, timestamp: now })]);
+  assert.equal(await until('next', 200), 202, 'the pass after the one that read the other chat');
   store.close();
 });
 test('a group turned off takes its words out of what the model is shown, wherever they went', async () => {
@@ -1173,7 +1175,7 @@ test('an old post edited today is read; one left as it was is not', async () => 
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
   service.ingest([fixture('trip'), fixture('old', { timestamp: now - 1000 })]);
-  store.db.prepare('UPDATE messages SET timestamp=?').run(now - 3 * 86400000);
+  store.db.prepare('UPDATE messages SET timestamp=?').run(now - 15 * 86400000);
   editBy(service, 'trip', now - 60000, 'הטיול מבוטל');
   await service.analyzePending(now);
   assert.deepEqual(read, ['trip']);

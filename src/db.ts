@@ -226,6 +226,10 @@ export class Store {
         .run(hash(`${key}\0${chatId}\0${part}`), chatId, piece, +silent, +urgent, now, parseMode ?? null, eventId ?? null);
     }
   }
+  /** Takes back a one-part message that has not been sent yet. */
+  cancel(key: string, chatId: string) {
+    return !!this.db.prepare('DELETE FROM outbox WHERE id=? AND sent_at IS NULL').run(hash(`${key}\0${chatId}\0${0}`)).changes;
+  }
   // A QR is useless as text in a chat, so pairing images ride the same retrying outbox.
   enqueuePhoto(key: string, chatId: string, photo: string, caption: string, now = Date.now()) {
     this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,photo) VALUES(?,?,?,?,?,?,?)`)

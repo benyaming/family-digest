@@ -28,10 +28,15 @@ export function isQuiet(c: Config, now: number): boolean {
   const { start, end } = c.quietHours;
   return start === end ? false : start < end ? hour >= start && hour < end : hour >= start || hour < end;
 }
+/** A point in time as a parent reads it: "3 декабря в 18:20". */
+export function moment(c: Config, at: number): string {
+  return new Intl.DateTimeFormat('ru-RU', { timeZone: c.timezone, day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }).format(at);
+}
 export class FamilyService {
-  private analyzing = false;
-  /** How far a pending message has used up the wait of what follows it in its chat. */
-  private failed = new Map<string, number>();
+  /** Whether a change to what was just told may be about to be read. */
+  analyzing = false;
+  /** Pending messages that could not be read: how often the model was away or failed on them, and when to try again. */
+  private failed = new Map<string, { since: number; polls: number; faults: number; retryAt: number }>();
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
@@ -195,13 +200,15 @@ export class FamilyService {
       const stale = pending.filter(m => saidAt(m) < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       for (const m of stale) this.failed.delete(m.id);
+      if (stale.length === pending.length) this.failing(null);
       const failures: unknown[] = [], held = new Set<string>();
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written.
       for (const message of pending.filter(m => !stale.includes(m))) {
         const group = this.groups.find(g => g.id === message.chat_id);
-        if (!group || held.has(group.id)) continue;
+        const before = this.failed.get(message.id);
+        if (!group || held.has(group.id) || (before && now < before.retryAt)) continue;
         try {
           // Include a small recent conversation window so replies/corrections have context.
           // Of two messages in one second only the one already read is earlier.
@@ -241,6 +248,8 @@ export class FamilyService {
             }
           });
           this.failed.delete(message.id);
+          this.store.set('model:readAt', now);
+          this.failing(null);
         } catch (error) {
           // What follows in its chat waits for it, or a correction would be read before what
           // it corrects. A message that lost its race is not a failure worth reporting: its
@@ -249,14 +258,27 @@ export class FamilyService {
           if (error instanceof StaleMessage) continue;
           failures.push(error);
           // One the model can never read must not silence its chat, so the wait ends: after three
-          // failures over the message itself, or an hour of polls in which the model was away.
-          const spent = (this.failed.get(message.id) ?? 0) + (error instanceof ModelUnavailable ? this.config.alertPollSeconds / 3600 : 1 / 3);
-          this.failed.set(message.id, spent);
-          if (spent > 0.999) held.delete(group.id);
+          // failures over the message itself, or an hour of polls in which the model was away. A
+          // model that does not answer is not held against the message until it has read another
+          // one since: when it comes back, the chat is still read in order.
+          const away = error instanceof ModelUnavailable, silent = away || (error instanceof Error && error.name === 'TimeoutError');
+          const poll = this.config.alertPollSeconds, since = before?.since ?? now;
+          const polls = (before?.polls ?? 0) + +away, faults = (before?.faults ?? 0) + +!away;
+          const waited = (away ? polls * poll >= 3600 : faults >= 3) && (!silent || this.store.get('model:readAt', 0) > since);
+          // From then on it is tried ever more rarely, up to once an hour: each try is paid for.
+          this.failed.set(message.id, { since, polls, faults, retryAt: waited && !away ? now + Math.min(3600, poll * 2 ** (faults - 3)) * 1000 : 0 });
+          if (waited) held.delete(group.id);
+          // One message that cannot be read is not an outage, and neither is a bad answer.
+          else if (silent) this.failing(now);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');
     } finally { this.analyzing = false; }
+  }
+  /** Since when no message could be read, for the notice about it. */
+  private failing(at: number | null) {
+    const since = this.store.get<number | null>('model:failingSince', null);
+    if ((at === null) !== (since === null)) this.store.set('model:failingSince', at);
   }
   /** What a finding changes about a known event, or nothing when the model plainly said so. */
   private changeIn(finding: Finding) {
@@ -354,6 +376,8 @@ export class FamilyService {
     const events = (finding.event && this.knownEvents(now).get(finding.event)) || [];
     const untold = audience.filter(child => !events.some(e => !e.children.length || e.children.includes(child)));
     const detail = this.said(finding, finding.detail);
+    // After an outage the news may be days old, and has to say so.
+    const late = this.day(at) < this.day(now) ? [`Написано ${moment(this.config, at)}.`] : [];
     // The model read every version before it wrote, so its words may repeat any of them.
     const chats = [...new Set([...events.flatMap(e => e.chats), group.id])];
     if (events.length) this.store.mentionEvent(events[0]!.occurrence, now);
@@ -363,7 +387,7 @@ export class FamilyService {
       const children = events.length ? untold : audience;
       const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, chats, dueAt,
         basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt: at }, now);
-      for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
+      for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail, ...late], urgent);
     }
     for (const event of this.toldFor(events, audience)) {
       if (this.talk(finding, event)) continue;
@@ -388,7 +412,7 @@ export class FamilyService {
         // to stand on its own: this parent has not read the original.
         const withdrawn = this.store.withdraw(event.id, recipient);
         if (withdrawn && others.length) send(recipient, event.id, names(others), event.title, [event.told], withdrawn.urgent);
-        send(recipient, id, names(children), finding.title, withdrawn ? [news, `Раньше: ${history}`] : [line], urgent || !!withdrawn?.urgent);
+        send(recipient, id, names(children), finding.title, [...(withdrawn ? [news, `Раньше: ${history}`] : [line]), ...late], urgent || !!withdrawn?.urgent);
       }
       this.store.narrowEvent(event.id, others);
     }
