@@ -2,7 +2,7 @@ import makeWASocket, { BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, 
   type AuthenticationState, type SignalDataTypeMap, type WAMessage, type WAMessageKey, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import type { Logger } from 'pino';
-import { DELETED, UNREAD_PICTURE, UNREAD_VOICE, type Store } from './db.js';
+import { DELETED, UNREAD_DOCUMENT, UNREAD_PICTURE, UNREAD_VOICE, type Store } from './db.js';
 import { lastHeard } from './outage.js';
 import { attachmentSource } from './attachments.js';
 import type { FamilyService } from './service.js';
@@ -109,7 +109,7 @@ export function extractText(content?: proto.IMessage | null): { text: string; ki
   if (m.extendedTextMessage?.text) return { text: m.extendedTextMessage.text, kind: 'text' };
   if (m.imageMessage) return { text: m.imageMessage.caption || UNREAD_PICTURE, kind: 'image' };
   if (m.videoMessage) return { text: m.videoMessage.caption || '[Видео: содержимое не распознано]', kind: 'video' };
-  if (m.documentMessage) return { text: `${m.documentMessage.caption || ''}\n[Документ: ${m.documentMessage.fileName || 'без имени'}; содержимое не прочитано]`.trim(), kind: 'document' };
+  if (m.documentMessage) return { text: `${m.documentMessage.caption || ''}\n[Документ: ${m.documentMessage.fileName || 'без имени'}${UNREAD_DOCUMENT}`.trim(), kind: 'document' };
   if (m.audioMessage) return { text: UNREAD_VOICE, kind: 'audio' };
   const poll = m.pollCreationMessage || m.pollCreationMessageV2 || m.pollCreationMessageV3;
   if (poll) return { text: `[Опрос] ${poll.name}\n${poll.options?.map(o => o.optionName).join('\n') || ''}`, kind: 'poll' };

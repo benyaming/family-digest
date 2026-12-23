@@ -1,0 +1,121 @@
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { crc32, deflateSync, inflateRawSync } from 'node:zlib';
+import { AttachmentRefused } from './types.js';
+
+/** What is in a document: words, or its first pages (nothing for one that cannot be drawn) and how many there are. */
+type Content = { text: string } | { pages: (Page | null)[]; total: number };
+/** A page as it looks, and the words the file holds for it. */
+type Page = { picture: Uint8Array; words: string };
+export const MAX_PAGES = 10;
+// A page of A4 at about 150 dots an inch.
+const LONG_SIDE = 1700;
+const MAX_PAGE_CHARACTERS = 12000, MAX_WORD_BYTES = 20 * 1024 * 1024, MAX_WORD_CHARACTERS = 40000;
+// Real notices take up to 64 MB. A page scanned in colour at 600 dots an inch is 104 MB unpacked.
+const MAX_MEMORY = 256 * 1024 * 1024;
+const TASK = 'unpack a document';
+
+/**
+ * Opens a document away from everything else the service does: whoever is in a group can send one
+ * that takes hours or gigabytes to draw, and only a thread of its own can be stopped halfway.
+ */
+export async function unpackDocument(file: Buffer, patience = 60000): Promise<Content> {
+  const worker = new Worker(new URL(import.meta.url), { workerData: { task: TASK, file }, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const { content, refused } = await new Promise<{ content?: Content; refused?: string }>((resolve, reject) => {
+      timer = setTimeout(() => reject(new AttachmentRefused('The document takes too long to open')), patience);
+      worker.once('message', resolve);
+      worker.once('error', e => reject(new AttachmentRefused('The document cannot be opened', { cause: e })));
+      worker.once('exit', () => reject(new AttachmentRefused('The document cannot be opened')));
+    });
+    if (!content) throw new AttachmentRefused(refused);
+    return content;
+  } finally { clearTimeout(timer); await worker.terminate(); }
+}
+
+/** A file out of a ZIP archive, by the list at its end. */
+function unzip(archive: Buffer, name: string): Buffer | undefined {
+  const end = archive.lastIndexOf('PK\x05\x06', undefined, 'latin1');
+  if (end < 0) return;
+  let at = archive.readUInt32LE(end + 16);
+  for (let left = archive.readUInt16LE(end + 10); left > 0; left--) {
+    if (archive.readUInt32LE(at) !== 0x02014b50) return;
+    const length = archive.readUInt16LE(at + 28);
+    if (archive.toString('utf8', at + 46, at + 46 + length) !== name) { at += 46 + length + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32); continue; }
+    const method = archive.readUInt16LE(at + 10), size = archive.readUInt32LE(at + 20), local = archive.readUInt32LE(at + 42);
+    const start = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28), packed = archive.subarray(start, start + size);
+    return method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: MAX_WORD_BYTES });
+  }
+}
+/** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
+function wordText(xml: string) {
+  let text = '', cells = 0, copy = 0, struck = false;
+  // What Word drew once more for older programs is a copy of what stands before it.
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback)>|<(w:r|w:tc|mc:Fallback)(?: [^<>]*)?>/g)) {
+    if (open === 'mc:Fallback') copy++;
+    if (close === 'mc:Fallback') { copy--; continue; }
+    if (copy > 0) continue;
+    if (open === 'w:r') struck = false;
+    else if (tag?.endsWith('strike')) struck = !/"(?:0|false|off)"/.test(all);
+    else if (words !== undefined) text += struck ? '' : words;
+    else if (tag) text += tag === 'tab' ? '\t' : tag === 'noBreakHyphen' ? '-' : '\n';
+    else if (open) cells++;
+    else if (close === 'w:tc') { cells--; text = `${text.replace(/ +$/, '')} | `; }
+    else if (close === 'w:tr') text = `${text.replace(/ \| $/, '')}\n`;
+    // Paragraphs inside a cell stay on the line of its row.
+    else text += cells ? ' ' : '\n';
+  }
+  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  text = text.replace(/&(?:#x([\da-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {
+    const code = hex ? parseInt(hex, 16) : Number(dec);
+    return name ? entities[name.toLowerCase()]! : code <= 0x10ffff ? String.fromCodePoint(code) : all;
+  }).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return text.length > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS)}\n[Прочитано только начало документа]` : text;
+}
+/** Red, green, blue and an unused byte for each dot, as a PNG file. */
+function png(width: number, height: number, dots: Uint8Array) {
+  const rows = Buffer.alloc(height * (1 + width * 3));
+  for (let y = 0, from = 0, to = 0; y < height; y++) {
+    to++; // Every row starts with the filter it was packed with: none.
+    for (let x = 0; x < width; x++, from += 4) { rows[to++] = dots[from]!; rows[to++] = dots[from + 1]!; rows[to++] = dots[from + 2]!; }
+  }
+  const part = (type: string, data: Buffer) => {
+    const b = Buffer.alloc(12 + data.length);
+    b.writeUInt32BE(data.length, 0); b.write(type, 4, 'latin1'); data.copy(b, 8);
+    b.writeUInt32BE(crc32(b.subarray(4, 8 + data.length)), 8 + data.length);
+    return b;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0); head.writeUInt32BE(height, 4); head[8] = 8; head[9] = 2;
+  return Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), part('IHDR', head), part('IDAT', deflateSync(rows)), part('IEND', Buffer.alloc(0))]);
+}
+async function drawPages(file: Buffer): Promise<Content> {
+  // All that the library works with lies in one memory, which only grows through this call.
+  const grow = WebAssembly.Memory.prototype.grow;
+  WebAssembly.Memory.prototype.grow = function (pages) {
+    if (this.buffer.byteLength + pages * 65536 > MAX_MEMORY) throw new RangeError('The document takes too much memory');
+    return grow.call(this, pages);
+  };
+  const { PDFiumLibrary } = await import('@hyzyla/pdfium');
+  const document = await (await PDFiumLibrary.init()).loadDocument(file), total = document.getPageCount(), pages: (Page | null)[] = [];
+  for (let i = 0; i < Math.min(total, MAX_PAGES); i++) {
+    try {
+      const page = document.getPage(i), { originalWidth, originalHeight } = page.getOriginalSize(), scale = LONG_SIDE / Math.max(originalWidth, originalHeight);
+      const drawn = await page.render({ scale, render: async ({ width, height, data }) => png(width, height, data) });
+      let words = '';
+      try { words = page.getText().trim().slice(0, MAX_PAGE_CHARACTERS); } catch { /* the picture will do */ }
+      pages.push(drawn.width && drawn.height ? { picture: drawn.data, words } : null);
+    } catch { pages.push(null); }
+  }
+  return { pages, total };
+}
+async function open(file: Buffer): Promise<{ content: Content } | { refused: string }> {
+  // Some programs put a few bytes of their own before a PDF.
+  if (file.subarray(0, 1024).includes('%PDF-')) return { content: await drawPages(file) };
+  const xml = file.toString('latin1', 0, 4) === 'PK\x03\x04' ? unzip(file, 'word/document.xml') : undefined;
+  if (!xml) return { refused: 'Not a PDF or Word document' };
+  const text = wordText(xml.toString('utf8'));
+  // A notice may be a picture pasted into an empty page.
+  return text || !/<(?:pic:pic|v:imagedata)\b/.test(xml.toString('utf8')) ? { content: { text } } : { refused: 'The document holds only pictures' };
+}
+if (!isMainThread && workerData?.task === TASK) parentPort!.postMessage(await open(Buffer.from(workerData.file)));

@@ -17,6 +17,7 @@
     "mcp": "node --env-file-if-exists=.env --import tsx src/mcp.ts"
   },
   "dependencies": {
+    "@hyzyla/pdfium": "3.0.1",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@whiskeysockets/baileys": "7.2.1",
     "cron-parser": "5.10.0",

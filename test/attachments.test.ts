@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import { getMediaKeys, proto } from '@whiskeysockets/baileys';
-import { AttachmentReader, AttachmentRefused, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
+import { AttachmentReader, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
 import { loadEnv } from '../src/config.js';
 import { DELETED, UNREAD_PICTURE, UNREAD_VOICE } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
 import { Scheduler } from '../src/scheduler.js';
-import { ModelUnavailable, type Message } from '../src/types.js';
+import { AttachmentRefused, ModelUnavailable, type Message } from '../src/types.js';
 import { WhatsApp } from '../src/whatsapp.js';
 import { setup, fixture, now, group, analysis, recognise } from './helpers.js';
 
@@ -271,12 +271,12 @@ test('the model is told what was said since only when there is something, and no
   assert.ok(bodies.every(b => !b.messages[1]!.content.includes('attachment')));
   env.store.close();
 });
-test('a long picture is cut to stay in the context, a long text is not kept', async () => {
+test('a long picture or document is cut to stay in the context, a long text is not kept', async () => {
   const env = watching();
-  for (const [name, kind, at] of [['picture', 'image', 3], ['text', 'text', 2]] as const) env.store.insert(fixture(name, { kind, text: name + 'я'.repeat(3000), timestamp: now - at * minute }), now);
+  for (const [name, kind, at] of [['picture', 'image', 4], ['theirpdf', 'document', 3], ['text', 'text', 2]] as const) env.store.insert(fixture(name, { kind, text: name + 'я'.repeat(3000), timestamp: now - at * minute }), now);
   env.service.ingest([fixture('reply', { timestamp: now - minute, text: 'Отменяется' })]);
   await env.service.analyzePending(now);
-  assert.deepEqual(env.calls.at(-1)!.earlier.map(t => [t.slice(0, 7), t.length]), [['picture', 1999]]);
+  assert.deepEqual(env.calls.at(-1)!.earlier.map(t => [t.slice(0, 7), t.length]), [['picture', 1999], ['theirpd', 1999]]);
   env.store.close();
 });
 
@@ -876,6 +876,14 @@ test('the picture model is asked with the picture alone, and with a key only if 
     assert.deepEqual(body.messages[1].content, [{ type: 'image_url', image_url: { url: `data:image/png;base64,${png(10, 10).toString('base64')}` } }]);
     assert.equal(authorization(init), key ? 'Bearer secret' : undefined);
   }
+});
+test('the words a file holds for a page go with the picture of it, as data', async () => {
+  const { model, sent } = seeing(answer(reply('text', words)));
+  await model.read(png(10, 10)); await model.read(png(10, 10), undefined, 'Сбор 15.2 "двор"');
+  const [alone, both] = sent.map(({ init }) => JSON.parse(init.body as string).messages);
+  assert.ok(both[0].content.startsWith(alone[0].content) && both[0].content.length > alone[0].content.length);
+  assert.equal(both[1].content.length, 2);
+  assert.deepEqual([both[1].content[1].type, JSON.parse(both[1].content[1].text)], ['text', { textInFile: 'Сбор 15.2 "двор"' }]);
 });
 test('what the picture model answers', async () => {
   const read = (respond: Respond) => seeing(respond).model.read(png(10, 10));

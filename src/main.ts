@@ -7,7 +7,7 @@ import { JsonModel } from './llm.js';
 import { FamilyService } from './service.js';
 import { Telegram } from './telegram.js';
 import { WhatsApp } from './whatsapp.js';
-import { AttachmentReader, PictureModel, VoiceModel } from './attachments.js';
+import { AttachmentReader, DocumentModel, PictureModel, VoiceModel } from './attachments.js';
 import { Scheduler } from './scheduler.js';
 import { watchOutages } from './outage.js';
 import { buildApi } from './api.js';
@@ -22,7 +22,7 @@ store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
 const service = new FamilyService(store, config, new JsonModel(env), env.telegramChats);
 const readers = [
-  ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env), log)] : []),
+  ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env), log), new AttachmentReader(service, 'document', new DocumentModel(new PictureModel(env)), log)] : []),
   ...(env.speechModel ? [new AttachmentReader(service, 'audio', new VoiceModel(env), log)] : []),
 ];
 service.reads = new Set(readers.map(r => r.kind));

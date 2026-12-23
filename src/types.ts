@@ -4,6 +4,8 @@ import { z } from 'zod';
 export class ReplyError extends Error {}
 /** The model could not be asked at all, which says nothing about what it was asked. */
 export class ModelUnavailable extends Error {}
+/** Reading an attachment again would end the same way. */
+export class AttachmentRefused extends Error {}
 
 export interface Message {
   id: string; chat_id: string; external_id: string; sender: string;

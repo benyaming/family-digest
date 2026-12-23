@@ -255,8 +255,8 @@ export class FamilyService {
           const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
             .all(group.id, message.id, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
-          // A picture full of text is cut, for the words under it come first, and so is a long talk.
-          const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
+          // A picture or document full of text is cut, for the words under it come first, and so is a long talk.
+          const context = earlier.reverse().map(m => m.kind !== 'text' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
           // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.
           const held = this.waiting(now).some(m => m.chat_id === group.id && this.awaitsAttachment(m, now));
           const later = this.store.saidAfter([message], this.config.chunkCharacters, held);
