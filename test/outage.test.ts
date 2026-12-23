@@ -17,6 +17,8 @@ function whatsapp(service: Service, status: string, openedAt = 0) {
   if (openedAt) service.store.set('wa:lastConnected', new Date(openedAt).toISOString());
 }
 
+/** What the night changes has a test of its own. */
+const dayOnly = { quietHours: { start: 0, end: 0 } };
 test('a WhatsApp outage is told once, hours in, and once when it is over', () => {
   for (const [status, away, upFor, expected] of [
     ['reconnecting', 2.9 * hour, awake, null],
@@ -30,7 +32,7 @@ test('a WhatsApp outage is told once, hours in, and once when it is over', () =>
     // It has just come back, and what was said meanwhile is arriving.
     ['connected', 30 * hour, awake, null],
   ] as const) {
-    const { service, store } = setup();
+    const { service, store } = setup({}, dayOnly);
     whatsapp(service, 'connected', now - day);
     watchOutages(service, now, awake);
     const at = now + away;
@@ -52,7 +54,7 @@ test('a WhatsApp outage is told once, hours in, and once when it is over', () =>
 });
 test('an unlinked device is told at once, also in the middle of an outage, and linking it again ends both', () => {
   for (const [code, earlier] of [[401, false], [440, false], [401, true]] as const) {
-    const { service, store } = setup();
+    const { service, store } = setup({}, dayOnly);
     whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
     if (earlier) { whatsapp(service, 'reconnecting'); watchOutages(service, now + 3 * hour, awake); sent(service); }
     whatsapp(service, `needs_attention:${code}`);
@@ -231,7 +233,7 @@ test('a device the parents unlinked and link again weeks later is not an outage'
   assert.equal(texts(service).length, 1); store.close();
 });
 test('a new link that is lost within its first moments is reported from then on', () => {
-  const { service, store } = setup(), link = new WhatsApp(service) as any;
+  const { service, store } = setup({}, dayOnly), link = new WhatsApp(service) as any;
   whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
   sqliteAuth(store); link.forgetSession();
   const opened = now + 5 * day;
@@ -249,6 +251,23 @@ test('a new link that is lost within its first moments is reported from then on'
   whatsapp(service, 'connected', opened + 14 * hour); watchOutages(service, opened + 15 * hour, awake);
   assert.deepEqual(texts(service).map(t => t.split(' ').slice(0, 3).join(' ')), ['⚠️ WhatsApp не', '✅ WhatsApp снова', '⚠️ WhatsApp отключил', '⚠️ WhatsApp не', '✅ WhatsApp снова']);
   store.close();
+});
+test('nobody is told in the morning that WhatsApp is back when it was lost again overnight', () => {
+  for (const [again, expected] of [[false, ['⚠️', '✅']], [true, ['⚠️', '⚠️', '✅']]] as const) {
+    const { service, store } = setup();
+    // Lost at 15:00, told at 18:00, back at 23:00.
+    whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
+    whatsapp(service, 'reconnecting'); watchOutages(service, now + 3 * hour, awake); sent(service);
+    whatsapp(service, 'connected', now + 8 * hour); watchOutages(service, now + 9 * hour, awake); watchOutages(service, now + 14 * hour, awake);
+    assert.equal(texts(service).length, 1, 'good news does not wait in the queue');
+    if (again) whatsapp(service, 'reconnecting');
+    watchOutages(service, now + 16 * hour + minute, awake); assert.equal(texts(service).length, again ? 1 : 2);
+    watchOutages(service, now + 17 * hour + minute, awake); sent(service);
+    whatsapp(service, 'connected', now + 19 * hour); watchOutages(service, now + 20 * hour, awake);
+    assert.deepEqual(texts(service).map(t => t.split(' ')[0]), expected);
+    if (again) assert.match(texts(service)[1]!, /с 8 сентября в 05:00/);
+    store.close();
+  }
 });
 test('whatever was told about one device, the loss of the next one is told once', () => {
   const lost = { away: ['reconnecting', 'не на связи'], dropped: ['needs_attention:401', 'отключил этого помощника'] } as const;

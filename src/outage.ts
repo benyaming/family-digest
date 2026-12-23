@@ -1,6 +1,6 @@
 import type { FamilyService } from './service.js';
 import type { Store } from './db.js';
-import { moment } from './service.js';
+import { isQuiet, moment } from './service.js';
 
 const MINUTE = 60000, HOUR = 60 * MINUTE;
 /** Reconnects are routine. A notice is for an outage somebody may have to look at. */
@@ -29,12 +29,13 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
   const end = (name: string, notice: string | null) => {
     const since = told(name);
     if (since === null) return;
+    // Over before its notice went out, through the night for example: nothing to tell.
+    const warned = service.recipients.filter(recipient => !store.cancel(`outage:${name}:${since}`, recipient));
+    // Good news waits for the morning, and may no longer be true by then.
+    if (notice && warned.length && isQuiet(config, now)) return;
     store.transaction(() => {
       store.set(`outage:${name}`, null);
-      for (const recipient of service.recipients) {
-        // Over before its notice went out, through the night for example: nothing to tell.
-        if (!store.cancel(`outage:${name}:${since}`, recipient) && notice) store.enqueue(`outage:${name}:${since}:over`, recipient, notice, true, false, now);
-      }
+      if (notice) for (const recipient of warned) store.enqueue(`outage:${name}:${since}:over`, recipient, notice, true, false, now);
     });
   };
   const status = store.get<string>('wa:status', 'disabled');
