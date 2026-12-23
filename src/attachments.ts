@@ -1,4 +1,4 @@
-import { downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
+import { DisconnectReason, downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
 import { OggOpusDecoder } from 'ogg-opus-decoder';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -26,7 +26,8 @@ class RequestRefused extends ModelUnavailable {}
 async function ask(request: typeof fetch, url: string, key: string, body: string | FormData) {
   const unreachable = (e: unknown) => new ModelUnavailable('Attachment model is unreachable', { cause: e });
   const response = await request(url, {
-    method: 'POST', signal: AbortSignal.timeout(180000), body,
+    // An address that sends requests on would have the file sent to somebody nobody chose.
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(180000), body,
     // A form names its own type, with the boundary it was made with.
     headers: { ...(typeof body === 'string' ? { 'content-type': 'application/json' } : {}), ...(key ? { authorization: `Bearer ${key}` } : {}) },
   }).catch(e => { throw e?.name === 'TimeoutError' ? e : unreachable(e); });
@@ -38,8 +39,11 @@ async function ask(request: typeof fetch, url: string, key: string, body: string
   // A connection lost halfway through the answer is a TypeError, as one that was never made is.
   return JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES).catch(e => { throw e instanceof TypeError ? unreachable(e) : e; })) as unknown;
 }
-/** Tells what an attachment says: '' when it has no words, and nothing when they cannot be made out. */
-export interface AttachmentModel { read(file: Buffer): Promise<string | undefined> }
+/**
+ * Tells what an attachment says: '' when it has no words, and nothing when they cannot be made
+ * out. `wanted` is asked again before the file is sent, when getting it ready took a while.
+ */
+export interface AttachmentModel { read(file: Buffer, wanted: () => boolean): Promise<string | undefined> }
 
 export class PictureModel implements AttachmentModel {
   constructor(private env: Pick<Env, 'visionBaseUrl' | 'visionApiKey' | 'visionModel'>, private request: typeof fetch = fetch) {}
@@ -60,9 +64,11 @@ export class PictureModel implements AttachmentModel {
 }
 export class VoiceModel implements AttachmentModel {
   constructor(private env: Pick<Env, 'speechBaseUrl' | 'speechApiKey' | 'speechModel' | 'speechLanguage'>, private request: typeof fetch = fetch) {}
-  async read(voice: Buffer) {
+  async read(voice: Buffer, wanted = () => true) {
+    const wav = await unpackVoice(voice);
+    if (!wanted()) return;
     const form = new FormData();
-    form.set('file', new Blob([await unpackVoice(voice)], { type: 'audio/wav' }), 'voice.wav');
+    form.set('file', new Blob([wav], { type: 'audio/wav' }), 'voice.wav');
     form.set('model', this.env.speechModel);
     form.set('response_format', 'json');
     if (this.env.speechLanguage) form.set('language', this.env.speechLanguage);
@@ -72,12 +78,14 @@ export class VoiceModel implements AttachmentModel {
   }
 }
 
+/** Whether a message, or any that it is wrapped in, was sent to be seen or heard once. */
+const once = (message: unknown): boolean => Object.entries(message ?? {}).some(([name, part]) => part instanceof Object && (name.startsWith('viewOnceMessage') || part.viewOnce || once(part.message)));
 /** The part of a message that is needed to fetch its attachment later, or nothing when it cannot be. */
 export function attachmentSource(message?: proto.IMessage | null) {
-  const outer = message?.ephemeralMessage?.message ?? message, content = normalizeMessageContent(message);
+  const content = normalizeMessageContent(message);
   const media = content?.imageMessage ?? content?.audioMessage;
   // What its sender wanted seen or heard once is not to be kept in words.
-  if (!media || media.viewOnce || outer?.viewOnceMessage || outer?.viewOnceMessageV2 || outer?.viewOnceMessageV2Extension) return;
+  if (!media || once(message)) return;
   const { directPath, mediaKey } = media;
   // The sender writes these. The path follows WhatsApp's own host, so a leading slash is what
   // keeps it from naming another; the message's full address could, and is not used.
@@ -181,12 +189,17 @@ export class AttachmentReader {
     if (this.busy) return;
     this.busy = true;
     try {
-      while (!this.stopped && clock() >= this.pause.until) {
+      while (!this.stopped && this.linked() && clock() >= this.pause.until) {
         const attachment = this.service.store.nextAttachment(this.kind, this.service.chatIds, clock());
         if (!attachment) return;
         await this.read(attachment, clock);
       }
     } finally { this.busy = false; }
+  }
+  /** Whoever unlinks WhatsApp, here or on the phone, expects nothing more to be fetched. What waits goes on once a new link is made. */
+  private linked() {
+    const { store } = this.service;
+    return store.get<string | null>('wa:lastConnected', null) !== '' && store.get<string>('wa:status', '') !== `needs_attention:${DisconnectReason.loggedOut}`;
   }
   /** What /status says about the model, and once the log. */
   private trouble(error: string | null) {
@@ -207,18 +220,18 @@ export class AttachmentReader {
     // Put off before it is touched: one that brings the whole service down is not the first thing it meets on its return.
     later();
     // The message may be deleted, or its group turned off, while its attachment is fetched or read.
-    const wanted = () => store.unreadAttachment(id) && this.service.chatIds.includes(chatId);
+    const wanted = () => this.linked() && store.unreadAttachment(id) && this.service.chatIds.includes(chatId);
     let file: Buffer;
     try { file = await this.download(source, this.kind); }
     // The network comes back sooner or later; a file that is gone does not.
     catch (e) { if (e instanceof AttachmentRefused || gone(e)) giveUp(e); else later(); return; }
     if (!wanted()) return;
     try {
-      const text = await this.model.read(file);
+      const text = await this.model.read(file, wanted);
+      if (!wanted()) return;
       this.pause = { until: 0, count: 0 };
       this.answers++;
       this.trouble(null);
-      if (!wanted()) return;
       if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
       if (e instanceof AttachmentRefused) return giveUp(e);
@@ -232,9 +245,11 @@ export class AttachmentReader {
       // Only our own words here too. The next one asked about is another, in case only this one
       // brings the model down. It is not put off for as long as a bad one: the model may be back
       // at any moment.
-      this.trouble(e instanceof ModelUnavailable ? e.message : (e as Error)?.name === 'TimeoutError' ? 'Attachment model does not answer in time' : 'Attachment model gives answers that cannot be used');
+      const late = (e as Error)?.name === 'TimeoutError', useless = !late && !(e instanceof ModelUnavailable);
+      this.trouble(useless ? 'Attachment model gives answers that cannot be used' : late ? 'Attachment model does not answer in time' : (e as Error).message);
       this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
-      later(15);
+      // A useless answer may be paid for like any other, so it is not asked for every few minutes.
+      later(useless ? 360 : 15);
     }
   }
 }

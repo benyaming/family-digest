@@ -550,13 +550,13 @@ test('a failure speaks against an attachment only when the model has answered si
     await run(24);
     assert.deepEqual([state(env, 'a'), state(env, 'b'), error_()], ['waiting', 'waiting', status]);
     broken = false;
-    for (const [i, expected] of ['waiting', 'waiting', givenUp ? 'failed' : 'waiting'].entries()) {
-      post(env, `more${i}`, {}, env.clock.at); await run(3);
-      assert.deepEqual([state(env, 'b'), state(env, `more${i}`)], ['read', 'read']);
-      if (i < 2 || !givenUp) assert.equal(state(env, 'a'), expected, `${error.message} ${i}`);
+    // One success after another, and time enough after each for the bad one to be tried again.
+    for (const [i, name] of ['b', 'more0', 'more1'].entries()) {
+      if (i) post(env, name, {}, env.clock.at);
+      await run(13);
+      assert.equal(state(env, name), 'read');
+      assert.equal(state(env, 'a'), givenUp && i === 2 ? 'failed' : 'waiting', `${error.message} ${i}`);
     }
-    post(env, 'last', {}, env.clock.at); await run(3);
-    assert.equal(state(env, 'a'), givenUp ? 'failed' : 'waiting', error.message);
     assert.ok(!env.warnings.some(w => w.includes('quotes')));
     env.store.close();
   }
@@ -580,6 +580,14 @@ test('a connection lost halfway through an answer is not the fault of the attach
   const model = new PictureModel({ visionBaseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, visionModel: 'sees', visionApiKey: '' });
   try { await assert.rejects(model.read(png(10, 10)), (e: Error) => e.constructor === ModelUnavailable); }
   finally { server.close(); }
+});
+test('a file is not sent on to where a model redirects', async () => {
+  const asked: string[] = [];
+  const server = createServer((request, response) => { asked.push(request.url!); request.resume(); response.writeHead(307, { location: '/elsewhere' }).end(); });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  const model = new PictureModel({ visionBaseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, visionModel: 'sees', visionApiKey: '' });
+  try { await assert.rejects(model.read(png(10, 10)), ModelUnavailable); assert.deepEqual(asked, ['/v1/chat/completions']); }
+  finally { server.closeAllConnections(); server.close(); }
 });
 test('a download that fails on the network is retried without limit and holds nothing back', async () => {
   const env = reading(setup(), undefined, source => { if (source === 'a') throw new TypeError('fetch failed'); return Buffer.from('file'); });
@@ -616,6 +624,32 @@ test('a message deleted, or its group turned off, during the download is never s
       env.store.close();
     }
   }
+});
+test('nothing is fetched or sent while WhatsApp is unlinked, and what waits goes on after', async () => {
+  for (const [key, off, on] of [['wa:lastConnected', '', '2026-09-07T12:00:00.000Z'], ['wa:status', 'needs_attention:401', 'connected']] as const) {
+    let during = () => {};
+    const env = reading(setup(), undefined, () => { during(); return Buffer.from('file'); });
+    post(env, 'a');
+    env.store.set(key, off); await env.tick();
+    assert.deepEqual([env.downloads, env.asked], [[], []]);
+    env.store.set(key, on); during = () => env.store.set(key, off); await env.tick();
+    assert.deepEqual([env.downloads, env.asked], [['a'], []]);
+    env.store.set(key, on); during = () => {}; await env.tick(now + hour);
+    assert.equal(state(env, 'a'), 'read'); env.store.close();
+  }
+});
+test('a recording that is no longer wanted once it is unpacked is not sent', async () => {
+  const { model, sent } = hearing(() => Response.json({ text: 'слова' })), asked: number[] = [];
+  assert.equal(await model.read(tone, () => { asked.push(sent.length); return false; }), undefined);
+  assert.deepEqual([asked, sent.length], [[0], 0]);
+  assert.equal(await model.read(tone, () => true), 'слова');
+});
+test('answers that cannot be used are asked for ever more rarely', async () => {
+  const env = reading(setup(), fail(new Error('truncated')));
+  post(env, 'a');
+  for (let i = 0; i < 14 * 24 * 12; i++) await env.tick(env.clock.at + 5 * minute);
+  assert.equal(state(env, 'a'), 'waiting');
+  assert.ok(env.asked.length > 50 && env.asked.length < 70, `${env.asked.length} in two weeks`); env.store.close();
 });
 test('a group turned off while its attachment is read keeps it waiting', async () => {
   const base = setup();
@@ -757,6 +791,11 @@ test('what was sent to be seen or heard once is not kept', () => {
     for (const [name, message] of once) {
       assert.equal(attachmentSource(message), undefined, `${key} ${name}`);
       assert.equal(attachmentSource({ ephemeralMessage: { message } }), undefined, `${key} ephemeral ${name}`);
+      // Wrappers may hold one another in any order, a few deep.
+      for (const [inner, expected] of [[message, false], [{ [key]: media }, true]] as const) {
+        const deep = { ephemeralMessage: { message: { associatedChildMessage: { message: { ephemeralMessage: { message: inner } } } } } };
+        assert.equal(!!attachmentSource(proto.Message.decode(proto.Message.encode(proto.Message.create(deep)).finish())), expected, `${key} deep ${name}`);
+      }
     }
   }
 });
