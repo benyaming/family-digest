@@ -10,6 +10,8 @@ const CATCH_UP = 2 * MINUTE;
 /** A machine that was off is given time to connect before its own absence is reported. */
 const START_UP = 10 * MINUTE;
 
+/** That an outage is over, and who was told of it. */
+interface News { key: string; notice: string; warned: string[] }
 /** The last time everything said so far had reached us, or null before the first connection. */
 export const lastHeard = (store: Store) => store.get<number | null>('wa:heard', null) ?? (Date.parse(store.get('wa:lastConnected', '')) || null);
 /**
@@ -19,6 +21,7 @@ export const lastHeard = (store: Store) => store.get<number | null>('wa:heard', 
 export function watchOutages(service: FamilyService, now = Date.now(), upFor = process.uptime() * 1000) {
   const { store, config } = service;
   const told = (name: string) => store.get<number | null>(`outage:${name}`, null);
+  const over = (name: string) => `outage:over:${name === 'model' ? name : 'wa'}`;
   const begin = (name: string, since: number, notice: string) => {
     if (told(name) !== null || upFor < START_UP) return;
     store.transaction(() => {
@@ -29,23 +32,31 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
   const end = (name: string, notice: string | null) => {
     const since = told(name);
     if (since === null) return;
-    // Over before its notice went out, through the night for example: nothing to tell.
-    const warned = service.recipients.filter(recipient => !store.cancel(`outage:${name}:${since}`, recipient));
-    // Good news waits for the morning, and may no longer be true by then.
-    if (notice && warned.length && isQuiet(config, now)) return;
     store.transaction(() => {
       store.set(`outage:${name}`, null);
-      if (notice) for (const recipient of warned) store.enqueue(`outage:${name}:${since}:over`, recipient, notice, true, false, now);
+      // Over before its notice went out, through the night for example: nothing to tell.
+      const warned = service.recipients.filter(recipient => !store.cancel(`outage:${name}:${since}`, recipient));
+      const before = store.get<News | null>(over(name), null)?.warned ?? [];
+      if (notice && warned.length) store.set(over(name), { key: `outage:${name}:${since}:over`, notice, warned: [...new Set([...before, ...warned])] });
+    });
+  };
+  /** Good news waits for the morning here and not in the queue: by then it may no longer be true. */
+  const allClear = (name: string) => {
+    const news = store.get<News | null>(over(name), null);
+    if (!news || isQuiet(config, now)) return;
+    store.transaction(() => {
+      store.set(over(name), null);
+      for (const recipient of news.warned) store.enqueue(news.key, recipient, news.notice, true, false, now);
     });
   };
   const status = store.get<string>('wa:status', 'disabled');
-  if (status === 'disabled') { end('wa', null); end('unlinked', null); }
+  if (status === 'disabled') { end('wa', null); end('unlinked', null); if (store.get(over('wa'), null)) store.set(over('wa'), null); }
   else if (status === 'connected') {
     if (now - Date.parse(store.get('wa:lastConnected', '')) >= CATCH_UP) {
       // Only forwards: after a power cut the clock may run behind until it is synchronised.
       store.set('wa:heard', Math.max(now, store.get('wa:heard', 0)));
-      const over = '✅ WhatsApp снова на связи. Разбираю то, что накопилось.';
-      end('unlinked', told('wa') === null ? over : null); end('wa', over);
+      for (const name of ['wa', 'unlinked']) end(name, '✅ WhatsApp снова на связи. Разбираю то, что накопилось.');
+      allClear('wa');
     }
   } else {
     // While a device is being linked there is nothing to report, and once it is, its own first
@@ -63,7 +74,7 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
     }
   }
   const failing = store.get<number | null>('model:failingSince', null);
-  if (failing === null) end('model', '✅ Модель снова отвечает. Разбираю то, что накопилось.');
+  if (failing === null) { end('model', '✅ Модель снова отвечает. Разбираю то, что накопилось.'); allClear('model'); }
   else if (now - failing >= OUTAGE) {
     begin('model', failing, `⚠️ Модель не отвечает с ${moment(config, failing)}, ждут разбора: ${store.pending(service.chatIds).length}. Уведомлений и сводок пока не будет. Когда заработает, разберу всё, что накопилось.`);
   }

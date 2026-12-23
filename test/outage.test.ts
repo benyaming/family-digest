@@ -252,22 +252,44 @@ test('a new link that is lost within its first moments is reported from then on'
   assert.deepEqual(texts(service).map(t => t.split(' ').slice(0, 3).join(' ')), ['⚠️ WhatsApp не', '✅ WhatsApp снова', '⚠️ WhatsApp отключил', '⚠️ WhatsApp не', '✅ WhatsApp снова']);
   store.close();
 });
-test('nobody is told in the morning that WhatsApp is back when it was lost again overnight', () => {
-  for (const [again, expected] of [[false, ['⚠️', '✅']], [true, ['⚠️', '⚠️', '✅']]] as const) {
+test('that it is over is told in the morning, if it still is and to whom was warned', () => {
+  const ok = 'connected', lost = 'reconnecting', dropped = 'needs_attention:401';
+  // Lost at 15:00 and told by 18:00, back at 23:00. What happens overnight, in hours after 15:00.
+  for (const [name, first, night, expected] of [
+    ['still there', lost, [], ['⚠️', '✅']],
+    ['a routine reconnect at 3:00', lost, [[12, lost], [12.01, ok]], ['⚠️', '✅']],
+    ['the same after a 401', dropped, [[12, lost], [12.01, ok]], ['⚠️', '✅']],
+    ['lost again at 5:00', lost, [[14, lost]], ['⚠️', '⚠️']],
+    ['lost from 2:00 to 6:00', lost, [[11, lost], [15, ok]], ['⚠️', '✅']],
+    ['dropped at 5:00', lost, [[14, dropped]], ['⚠️', '⚠️']],
+  ] as const) for (const reached of [2, 1]) {
     const { service, store } = setup();
-    // Lost at 15:00, told at 18:00, back at 23:00.
-    whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
-    whatsapp(service, 'reconnecting'); watchOutages(service, now + 3 * hour, awake); sent(service);
-    whatsapp(service, 'connected', now + 8 * hour); watchOutages(service, now + 9 * hour, awake); watchOutages(service, now + 14 * hour, awake);
-    assert.equal(texts(service).length, 1, 'good news does not wait in the queue');
-    if (again) whatsapp(service, 'reconnecting');
-    watchOutages(service, now + 16 * hour + minute, awake); assert.equal(texts(service).length, again ? 1 : 2);
-    watchOutages(service, now + 17 * hour + minute, awake); sent(service);
-    whatsapp(service, 'connected', now + 19 * hour); watchOutages(service, now + 20 * hour, awake);
-    assert.deepEqual(texts(service).map(t => t.split(' ')[0]), expected);
-    if (again) assert.match(texts(service)[1]!, /с 8 сентября в 05:00/);
+    const tick = (at: number, status: string) => {
+      whatsapp(service, status, status === ok && store.get('wa:status', '') !== ok ? now + at * hour : 0);
+      watchOutages(service, now + at * hour, awake);
+    };
+    whatsapp(service, ok, now - day); watchOutages(service, now, awake);
+    tick(1, first); tick(3, first);
+    store.db.prepare('UPDATE outbox SET sent_at=1 WHERE chat_id IN (?,?)').run('111', reached === 2 ? '222' : '');
+    let status: string = ok, next = 0;
+    for (let minutes = 8 * 60; minutes < 18 * 60; minutes++) {
+      while (next < night.length && night[next]![0] * 60 <= minutes) status = night[next++]![1];
+      tick(minutes / 60, status);
+      if (minutes < 16 * 60) assert.ok(!texts(service).some(t => t.startsWith('✅')), 'no good news in the queue at night');
+    }
+    const told = (chat: string) => store.db.prepare('SELECT text FROM outbox WHERE chat_id=? ORDER BY rowid').all(chat).map(r => String(r.text).split(' ')[0]);
+    assert.deepEqual(told('111'), expected, name);
+    // The other parent never got the first warning.
+    assert.deepEqual(told('222'), reached === 2 ? expected : expected.slice(1).filter(t => t === '⚠️'), `${name}, one parent reached`);
     store.close();
   }
+});
+test('a model that fails again overnight is told again', () => {
+  const { service, store } = setup();
+  const tick = (at: number, failing: number | null) => { store.set('model:failingSince', failing === null ? null : now + failing * hour); watchOutages(service, now + at * hour, awake); };
+  tick(3, 0); sent(service); tick(8, null); tick(11, 11); tick(14, 11); tick(16, 11);
+  assert.deepEqual(texts(service).map(t => t.split(' ')[0]), ['⚠️', '⚠️']);
+  sent(service); tick(18, null); assert.equal(texts(service).length, 3); store.close();
 });
 test('whatever was told about one device, the loss of the next one is told once', () => {
   const lost = { away: ['reconnecting', 'не на связи'], dropped: ['needs_attention:401', 'отключил этого помощника'] } as const;
