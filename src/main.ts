@@ -22,8 +22,8 @@ store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
 const service = new FamilyService(store, config, new JsonModel(env), env.telegramChats);
 const readers = [
-  ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env))] : []),
-  ...(env.speechModel ? [new AttachmentReader(service, 'audio', new VoiceModel(env))] : []),
+  ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env), log)] : []),
+  ...(env.speechModel ? [new AttachmentReader(service, 'audio', new VoiceModel(env), log)] : []),
 ];
 service.reads = new Set(readers.map(r => r.kind));
 const whatsapp = new WhatsApp(service, log.child({ component: 'whatsapp' }));
@@ -37,8 +37,8 @@ async function work() {
   if (working || stopping) return;
   working = true;
   try {
-    // Two weeks is as far back as anything still waiting is read, and nothing is kept for longer, even when reading was turned off.
-    store.expireAttachments(Date.now() - 14 * 24 * 3600000);
+    // An alert this old is not sent any more, and nothing is kept for longer, even when reading was turned off.
+    store.expireAttachments(Date.now() - config.alertMaxAgeHours * 3600000);
     if (env.llmModel) {
       try {
         await service.analyzePending();
@@ -69,7 +69,7 @@ const outageTimer = setInterval(() => {
   try { watchOutages(service); } catch { log.warn('Outage check failed; retrying in a minute.'); }
 }, 60000);
 // On its own as well: a dozen photos of a party take minutes, and other chats need not wait for them.
-const readerTimer = setInterval(() => { for (const reader of readers) track(reader.tick()); }, 5000);
+const readerTimer = setInterval(() => { for (const reader of readers) track(reader.tick().catch(() => log.warn({ kind: reader.kind }, 'Reading attachments failed; retrying.'))); }, 5000);
 const deliveryTimer = setInterval(() => track(telegram.deliver()), 2000);
 async function stop() {
   if (stopping) return;

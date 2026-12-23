@@ -425,7 +425,7 @@ export class WhatsApp {
     socket.ev.on('messages.update', live(updates => {
       for (const { key, update } of updates) {
         if (!key.remoteJid || !key.id) continue;
-        if (update.message === null) this.edit(key.remoteJid, key.id, '[Сообщение удалено]', update.messageTimestamp, true);
+        if (update.message === null) this.edit(key.remoteJid, key.id, DELETED, update.messageTimestamp, true);
         else if (update.message) { const m = extractText(update.message); if (m) this.edit(key.remoteJid, key.id, m.text, update.messageTimestamp); }
       }
     }));

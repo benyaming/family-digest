@@ -1,4 +1,4 @@
-import { CONTEXT_HOURS, CONTEXT_MESSAGES, hash, Store } from './db.js';
+import { hash, Store } from './db.js';
 import type { Config, Group } from './config.js';
 import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
@@ -231,7 +231,8 @@ export class FamilyService {
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written. What arrives or is
-      // corrected meanwhile takes its place in that order.
+      // corrected meanwhile takes its place in that order. Only a chat that waits for an
+      // attachment is passed over, and the others go on.
       for (;;) {
         const now = clock();
         const message = next(now);
@@ -242,10 +243,11 @@ export class FamilyService {
           // Of two messages in one second only the one already read is earlier.
           const start = saidAt(message);
           const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1))
-            ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT ${CONTEXT_MESSAGES}`)
-            .all(group.id, message.id, start - CONTEXT_HOURS * 3600000, start, start) as unknown as Message[];
+            ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
+            .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
           // A picture full of text is cut, for the words under it come first, and so is a long talk.
           const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
+          const later = this.store.saidAfter(message);
           // A message larger than one model call is split. Every fragment is analysed and
           // their findings are collected into one decision, so an action in the first part
           // and an unrelated one in the last both survive, and neither is published until
@@ -254,7 +256,7 @@ export class FamilyService {
           for (const fragment of chunkMessages([message], this.config.chunkCharacters)) {
             // Asked anew each time: this group or another may have been turned off meanwhile.
             if (!this.chatIds.includes(group.id)) throw new StaleMessage();
-            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context));
+            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context, later));
           }
           // A history sync delivers the newest messages first: what was said before this one, and
           // has only now arrived, is read before it.
@@ -267,7 +269,7 @@ export class FamilyService {
             // The work was computed against these exact revisions. If any was edited or
             // completed while the model was running, the result is abandoned and the
             // corrected text is left pending for a fresh analysis.
-            if (!this.store.complete(message, context)) throw new StaleMessage();
+            if (!this.store.complete(message, [...context, ...later])) throw new StaleMessage();
             for (const analysis of analyses) this.record(group, analysis, now);
             if (!current.alerts || !this.recipients.length) return;
 

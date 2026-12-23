@@ -1,5 +1,6 @@
 import { downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
 import { OggOpusDecoder } from 'ogg-opus-decoder';
+import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { Env } from './config.js';
 import { discard, MAX_MODEL_RESPONSE_BYTES, readCapped } from './llm.js';
@@ -94,7 +95,7 @@ export async function downloadAttachment(source: string, kind: 'image' | 'audio'
   }
   return Buffer.concat(chunks);
 }
-/** WhatsApp no longer has the file, or never had one at such an address. */
+/** WhatsApp no longer has the file, never had one at such an address, or has a damaged one. */
 const gone = (e: unknown) => [400, 403, 404, 410].includes(Number((e as { output?: { statusCode?: number } } | null)?.output?.statusCode));
 
 // Unpacked, a picture takes three or four bytes a pixel however small its file is. A phone's
@@ -118,10 +119,14 @@ export function pictureType(b: Buffer): string | undefined {
 // Silence takes next to nothing packed, so a small file may hold a day of it. Unpacked, a quarter
 // of an hour is 29 MB, and takes a speech model about a minute.
 export const MAX_VOICE_SECONDS = 15 * 60;
-const RATE = 16000;
+const RATE = 16000, PIECE = 512;
 /** A voice message as the sound file any speech model takes: one channel, 16,000 samples a second. */
 export async function unpackVoice(file: Buffer, limit = MAX_VOICE_SECONDS): Promise<Uint8Array<ArrayBuffer>> {
-  if (file.toString('latin1', 0, 4) !== 'OggS') throw new AttachmentRefused('Not a voice message');
+  // Every stream in the file opens with a head that says how many channels to unpack, up to 255,
+  // and then it takes gigabytes. WhatsApp records one; the plain layout has two at most.
+  let head = file.indexOf('OpusHead');
+  if (file.toString('latin1', 0, 4) !== 'OggS' || head < 0) throw new AttachmentRefused('Not a voice message');
+  for (; head >= 0; head = file.indexOf('OpusHead', head + 1)) if (!(file[head + 9]! <= 2) || file[head + 18] !== 0) throw new AttachmentRefused('Too many channels');
   const decoder = new OggOpusDecoder(), sound: Buffer[] = [];
   let samples = 0;
   const add = ({ channelData, samplesDecoded, sampleRate }: { channelData: Float32Array[]; samplesDecoded: number; sampleRate: number }) => {
@@ -136,9 +141,11 @@ export async function unpackVoice(file: Buffer, limit = MAX_VOICE_SECONDS): Prom
   };
   try {
     await decoder.ready;
-    for (let at = 0; at < file.length; at += 4096) {
-      add(await decoder.decode(file.subarray(at, at + 4096)));
-      // A long one takes seconds, and messages keep coming.
+    // A packet of two bytes can stand for an eighth of a second, so a piece this small may still
+    // unpack into half a minute. That is what comes between two looks at the limit, and between
+    // two turns of everything else the service does.
+    for (let at = 0; at < file.length; at += PIECE) {
+      add(await decoder.decode(file.subarray(at, at + PIECE)));
       await new Promise(resolve => setImmediate(resolve));
     }
     add(await decoder.flush());
@@ -162,7 +169,7 @@ export class AttachmentReader {
   private pause = { until: 0, count: 0 };
   /** How often the model failed on an attachment, apart from how often the attachment could not be fetched. */
   private faults = new Map<string, number>();
-  constructor(private service: FamilyService, readonly kind: 'image' | 'audio', private model: AttachmentModel, private download = downloadAttachment) {}
+  constructor(private service: FamilyService, readonly kind: 'image' | 'audio', private model: AttachmentModel, private log?: Pick<Logger, 'warn'>, private download = downloadAttachment) {}
   stop() { this.stopped = true; }
   async tick(clock: () => number = Date.now) {
     if (this.busy) return;
@@ -175,32 +182,45 @@ export class AttachmentReader {
       }
     } finally { this.busy = false; }
   }
+  /** What /status says about the model. */
+  private trouble(error: string | null) { this.service.store.set(`attachments:${this.kind}:error`, error); }
   private async read({ id, chatId, source, attempts }: { id: string; chatId: string; source: string; attempts: number }, clock: () => number) {
     const { store } = this.service;
-    const later = (most = 60) => store.retryAttachment(id, clock() + Math.min(most, 2 ** attempts) * MINUTE);
-    const end = (state: 'read' | 'wordless' | 'failed', text = '') => { this.faults.delete(id); store.finishAttachment(id, state, text, clock()); };
+    const later = (most = 60) => store.retryAttachment(id, attempts + 1, clock() + Math.min(most, 2 ** attempts) * MINUTE);
+    const end = (state: 'read' | 'wordless', text = '') => { this.faults.delete(id); store.finishAttachment(id, state, text, clock()); };
+    const giveUp = (e: unknown) => {
+      this.faults.delete(id);
+      store.finishAttachment(id, 'failed', '', clock());
+      // Only our own words: another error may quote what the attachment says.
+      this.log?.warn({ kind: this.kind, reason: e instanceof AttachmentRefused ? e.message : (e as Error)?.name }, 'An attachment was given up');
+    };
+    // Put off before it is touched: one that brings the whole service down is not the first thing it meets on its return.
+    later();
     // The message may be deleted, or its group turned off, while its attachment is fetched or read.
     const wanted = () => store.unreadAttachment(id) && this.service.chatIds.includes(chatId);
     let file: Buffer;
     try { file = await this.download(source, this.kind); }
     // The network comes back sooner or later; a file that is gone does not.
-    catch (e) { if (e instanceof AttachmentRefused || gone(e)) end('failed'); else later(); return; }
+    catch (e) { if (e instanceof AttachmentRefused || gone(e)) giveUp(e); else later(); return; }
     if (!wanted()) return;
     try {
       const text = await this.model.read(file);
       this.pause = { until: 0, count: 0 };
+      this.trouble(null);
       if (wanted()) end(text ? 'read' : 'wordless', text);
     } catch (e) {
-      if (e instanceof AttachmentRefused) return end('failed');
+      if (e instanceof AttachmentRefused) return giveUp(e);
       if (e instanceof ModelUnavailable) {
         // The next one asked about is another, in case only this one brings the model down. It is
         // not put off for as long as a bad one: the model may be back at any moment.
+        if (!this.pause.count) this.log?.warn({ kind: this.kind, reason: e.message }, 'The model for attachments is away; they wait');
+        this.trouble(e.message);
         this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
         return later(15);
       }
       const count = (this.faults.get(id) ?? 0) + 1;
       // No answer in time is more often a busy server than a hard file, so it is given two hours.
-      if (count >= ((e as Error)?.name === 'TimeoutError' ? 8 : 3)) return end('failed');
+      if (count >= ((e as Error)?.name === 'TimeoutError' ? 8 : 3)) return giveUp(e);
       this.faults.set(id, count);
       later();
     }

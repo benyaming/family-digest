@@ -7,7 +7,8 @@ const messageId = (chatId: string, externalId: string) => hash(`${chatId}\0${ext
 export const DELETED = '[Сообщение удалено]';
 /** What stands for a picture nobody wrote a word under, or for a voice message, until it is read. */
 export const UNREAD_PICTURE = '[Изображение: содержимое не распознано]', UNREAD_VOICE = '[Голосовое сообщение: не расшифровано]';
-const PICTURE_WORDS = '[Текст на картинке]', PHOTO = '[Фотография без текста]';
+// Of dates written in Hebrew letters about half were misread in real pictures, and hardly any written in digits.
+const PICTURE_WORDS = '[Текст на картинке, даты еврейскими буквами могут быть прочитаны неточно]', PHOTO = '[Фотография без текста]';
 const VOICE_WORDS = '[Голосовое сообщение, расшифровка может быть неточной]', SILENCE = '[Голосовое сообщение без слов]';
 /** What a message says once its attachment is read: the sender's own words first, then the attachment's. */
 function wording(said: string, kind: string, attachment?: { state: AttachmentState; text: string }) {
@@ -16,8 +17,8 @@ function wording(said: string, kind: string, attachment?: { state: AttachmentSta
   if (attachment.state === 'wordless') return caption || (voice ? SILENCE : PHOTO);
   return [caption, `${voice ? VOICE_WORDS : PICTURE_WORDS}\n${attachment.text}`].filter(Boolean).join('\n');
 }
-/** What is read along with a message: so many of those said before it, and no older than this. */
-export const CONTEXT_MESSAGES = 15, CONTEXT_HOURS = 6;
+/** For how long after an attachment read late what was said under it is told with it. */
+export const LATE_HOURS = 24;
 const PARTICLES = ['ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש'];
 // Hebrew attaches the article and prepositions to the word, so "אישורים" and "האישורים"
 // are unrelated FTS tokens and a prefix search cannot reach backwards past the ה. Search
@@ -165,7 +166,7 @@ export class Store {
     return this.db.prepare(`WITH late AS MATERIALIZED (SELECT chat_id,coalesce(edited_at,timestamp) said FROM attachments JOIN messages ON id=message_id WHERE state='read' AND read_at>?)
       SELECT m.*,a.state attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id
       WHERE m.timestamp<? AND (m.timestamp>=? OR (m.historical=0 AND (m.rowid>? OR EXISTS (
-        SELECT 1 FROM late WHERE late.chat_id=m.chat_id AND coalesce(m.edited_at,m.timestamp) BETWEEN said AND said+${CONTEXT_HOURS * 3600000})))) AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY m.timestamp,m.rowid LIMIT ?`)
+        SELECT 1 FROM late WHERE late.chat_id=m.chat_id AND coalesce(m.edited_at,m.timestamp) BETWEEN said AND said+${LATE_HOURS * 3600000})))) AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY m.timestamp,m.rowid LIMIT ?`)
       .all(readAfter, to, from, after, ...chats, limit) as unknown as Message[];
   }
   /** The attachment of a kind to try next: those not tried yet first, then those whose time to try again has come. */
@@ -177,7 +178,7 @@ export class Store {
   }
   /** Whether an attachment is still to be read. Its message may have been deleted meanwhile. */
   unreadAttachment(id: string) { return !!this.db.prepare("SELECT 1 FROM attachments WHERE message_id=? AND state='waiting'").get(id); }
-  retryAttachment(id: string, nextAt: number) { this.db.prepare('UPDATE attachments SET attempts=attempts+1,next_at=? WHERE message_id=?').run(nextAt, id); }
+  retryAttachment(id: string, attempts: number, nextAt: number) { this.db.prepare('UPDATE attachments SET attempts=?,next_at=? WHERE message_id=?').run(attempts, nextAt, id); }
   /**
    * Ends the reading of an attachment and forgets how to fetch it. Its words become a new wording
    * of the message, still said when the message was, and are read like any other. One without
@@ -188,25 +189,20 @@ export class Store {
     return this.transaction(() => {
       // Always later than the one before, so that a digest can tell what it has not seen.
       if (this.db.prepare("UPDATE attachments SET state=?,text=?,read_at=?,source=NULL WHERE message_id=? AND state='waiting'").run(state, text, Math.max(now, this.lastRead() + 1), id).changes !== 1) return false;
-      const message = this.db.prepare('SELECT *,rowid arrived FROM messages WHERE id=?').get(id) as unknown as Message & { arrived: number };
+      const message = this.db.prepare('SELECT text,kind FROM messages WHERE id=?').get(id) as unknown as Message;
       const told = wording(message.text, message.kind, { state, text });
       if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=?,revision=revision+1 WHERE id=?').run(told, +(state === 'wordless'), id);
-      if (state === 'read') this.reopenAfter(message);
       return true;
     });
   }
   /**
-   * Has what followed a message read again, as far as it was read against it. "Cancelled, sorry!"
-   * under a picture nobody had read yet called off nothing, and the picture's words alone would
-   * now send a child on a trip that is off.
+   * What was said after a message and has been read already, the newest of it: the message was
+   * delivered late, or its attachment took long to read, and it may have been called off since.
    */
-  private reopenAfter({ chat_id, arrived, ...message }: Message & { arrived: number }) {
-    const at = saidAt(message);
-    this.db.prepare(`UPDATE messages SET analyzed=0,revision=revision+1 WHERE id IN (
-      SELECT id FROM messages WHERE chat_id=? AND analyzed=1 AND historical=0 AND text NOT IN (?,?,?)
-        AND (coalesce(edited_at,timestamp)>? OR (coalesce(edited_at,timestamp)=? AND rowid>?)) AND coalesce(edited_at,timestamp)<=?
-      ORDER BY coalesce(edited_at,timestamp),rowid LIMIT ${CONTEXT_MESSAGES})`)
-      .run(chat_id, DELETED, PHOTO, SILENCE, at, at, arrived, at + CONTEXT_HOURS * 3600000);
+  saidAfter(message: Message) {
+    const rows = this.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND analyzed=1 AND historical=0 AND text NOT IN (?,?,?) AND coalesce(edited_at,timestamp)>?
+      ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 60`).all(message.chat_id, message.id, DELETED, PHOTO, SILENCE, saidAt(message)) as unknown as Message[];
+    return rows.reverse().map(m => ({ ...m, text: m.text.slice(0, 400) }));
   }
   /** Gives up on attachments nobody could read for so long that they are no longer to be had. */
   expireAttachments(before: number) { this.db.prepare("UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND received_at<?").run(before); }

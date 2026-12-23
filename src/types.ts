@@ -72,8 +72,11 @@ export const answerSchema = z.object({ answer: z.string().max(12000), sources: z
 export type Answer = z.infer<typeof answerSchema>;
 export interface Memory { key: string; value: string; confirmed: number; sources: string; updated_at: number }
 export interface Model {
-  /** `earlier` is what was said before `messages`: it explains them and is not reported on. */
-  analyze(messages: Message[], context: unknown, earlier?: Message[]): Promise<Analysis>;
+  /**
+   * `earlier` is what was said before `messages`: it explains them and is not reported on. Nor is
+   * `later`, said after them and read before: it may have changed them or called them off.
+   */
+  analyze(messages: Message[], context: unknown, earlier?: Message[], later?: Message[]): Promise<Analysis>;
   digest(groups: DigestGroup[], context: unknown): Promise<Digest>;
   answer(question: string, messages: Message[], context: unknown): Promise<Answer>;
   searchTerms(question: string): Promise<string[]>;
