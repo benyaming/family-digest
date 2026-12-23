@@ -4,6 +4,8 @@ import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
+/** How long a chat waits for a picture or a voice message: the time to read a dozen, and not enough to miss a call to come at once. */
+const ATTACHMENT_WAIT = 5 * 60000;
 /** A message that changed under its analysis while the model was running. */
 class StaleMessage extends Error {}
 
@@ -37,6 +39,8 @@ const silent = (error: unknown) => error instanceof ModelUnavailable || (error i
 export class FamilyService {
   /** Whether a change to what was just told may be about to be read. */
   analyzing = false;
+  /** The kinds of messages whose attachments are read. */
+  reads = new Set<string>();
   /** Pending messages the model failed on: in which wording, how often, and when to try again. */
   private failed = new Map<string, { revision: number; count: number; retryAt: number }>();
   private faults(message: Message) { const known = this.failed.get(message.id); return known?.revision === message.revision ? known : undefined; }
@@ -65,6 +69,7 @@ export class FamilyService {
     const before = new Set(this.groups.map(g => g.id));
     const added = groups.map(g => g.id).filter(id => !before.has(id));
     this.store.set('groups:selected', groups);
+    this.store.abandonAttachments([...before].filter(id => !groups.some(g => g.id === id)));
     if (added.length) this.store.set('wa:backfill', [...new Set([...this.store.get<string[]>('wa:backfill', []), ...added])]);
   }
   // Kids are managed from chat like groups are; config.json seeds the first run.
@@ -152,18 +157,18 @@ export class FamilyService {
     this.store.db.prepare('INSERT INTO analyses(chat_id,created_at,result) VALUES(?,?,?)').run(group.id, now, JSON.stringify(analysis));
     for (const memory of analysis.memories) this.store.remember(`${group.id}:${memory.key}`, memory.value, false, memory.sources, now);
   }
-  async summarize(from: number, to: number, filter?: string, after?: number) {
-    const key = `${from}:${to}:${filter || ''}:${after ?? ''}`;
+  async summarize(from: number, to: number, filter?: string, after?: number, readAfter?: number) {
+    const key = `${from}:${to}:${filter || ''}:${after ?? ''}:${readAfter ?? ''}`;
     const existing = this.summaries.get(key);
     if (existing) return existing;
-    const run = this.buildSummary(from, to, filter, after);
+    const run = this.buildSummary(from, to, filter, after, readAfter);
     this.summaries.set(key, run);
     try { return await run; } finally { this.summaries.delete(key); }
   }
-  private async buildSummary(from: number, to: number, filter?: string, after?: number) {
+  private async buildSummary(from: number, to: number, filter?: string, after?: number, readAfter?: number) {
     if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw new ReplyError('Некорректный период.');
     const groups = this.selectGroups(filter);
-    const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1, after);
+    const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1, after, readAfter);
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
     const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
     const read: { id: string; note: DigestGroup }[] = [];
@@ -171,9 +176,18 @@ export class FamilyService {
       const selected = messages.filter(m => m.chat_id === group.id);
       if (!selected.length) continue;
       const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
-      for (const chunk of chunkMessages(selected, this.config.chunkCharacters)) {
+      // What was said before the period is read by itself, with what was said since: a trip may
+      // have been called off in a message that an earlier digest has told. Attachments one by
+      // one, for between two of them a model loses the order of "trip", "cancelled", "back on".
+      const late = selected.filter(m => m.timestamp < from), attached = late.filter(m => m.attachment === 'read');
+      const batches = [...attached.map(m => [m]), late.filter(m => m.attachment !== 'read'), selected.filter(m => m.timestamp >= from)];
+      for (const chunk of batches.flatMap(batch => chunkMessages(batch, this.config.chunkCharacters))) {
         if (!this.chatIds.includes(group.id)) break;
-        const analysis = await this.model.analyze(chunk, this.context(group, to));
+        const own = new Set(chunk.map(m => m.id));
+        const analysis = chunk[0]!.timestamp < from
+          ? await this.model.analyze(chunk, { ...this.context(group, to), knownEvents: this.shownEvents(group, to) }, [], this.store.saidAfter(chunk, this.config.chunkCharacters, true))
+          : await this.model.analyze(chunk, this.context(group, to));
+        analysis.findings = analysis.findings.filter(f => f.sources.some(id => own.has(id)));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
         note.overviews.push(analysis.overview);
         note.findings.push(...analysis.findings.map(({ title, detail, actionable, dueAt }) => ({ title, detail, actionable, dueAt })));
@@ -190,7 +204,7 @@ export class FamilyService {
       const told = digest.groups.filter(g => notes[g.group - 1]);
       if (told.length) parts.push('\nВ группах', ...told.map(g => `• ${notes[g.group - 1]!.group}: ${g.summary}`));
       if (!digest.actions.length && !told.length) parts.push('Ничего важного.');
-      const unread = messages.filter(m => UNREAD.includes(m.kind)).length;
+      const unread = messages.filter(m => UNREAD.includes(m.kind) && m.attachment !== 'read' && m.attachment !== 'wordless').length;
       if (unread) parts.push(`\nВложений не прочитано: ${unread}`);
     }
     return { text: parts.join('\n'), messageCount: messages.length, from, to };
@@ -203,6 +217,10 @@ export class FamilyService {
     for (const id of stale) this.failed.delete(id);
     return pending.filter(m => !stale.has(m.id));
   }
+  /** Whether a message is still to be told what its attachment says. After the wait it is read as it is, and once more when its attachment has been. */
+  private awaitsAttachment(m: Message, now: number) {
+    return this.reads.has(m.kind) && m.attachment === 'waiting' && now < m.attachment_at! + ATTACHMENT_WAIT;
+  }
   async analyzePending(at?: number) {
     if (this.analyzing) return;
     this.analyzing = true;
@@ -212,11 +230,19 @@ export class FamilyService {
       // With nothing left to read, only asking tells whether an outage is over.
       if (!this.waiting(clock()).length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, clock());
       const failures = new Map<string, unknown>(), held = new Set<string>(), skipped = new Set<string>();
-      const next = (now: number) => this.waiting(now).find(m => !held.has(m.chat_id) && !skipped.has(`${m.id}:${m.revision}`) && now >= (this.faults(m)?.retryAt ?? 0));
+      const next = (now: number) => {
+        // What follows an attachment in its chat waits with it: it may answer or call off what that says.
+        const unread = new Set<string>();
+        return this.waiting(now).find(m => {
+          if (this.awaitsAttachment(m, now)) unread.add(m.chat_id);
+          return !unread.has(m.chat_id) && !held.has(m.chat_id) && !skipped.has(`${m.id}:${m.revision}`) && now >= (this.faults(m)?.retryAt ?? 0);
+        });
+      };
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written. What arrives or is
-      // corrected meanwhile takes its place in that order.
+      // corrected meanwhile takes its place in that order. Only a chat that waits for an
+      // attachment is passed over, and the others go on.
       for (;;) {
         const now = clock();
         const message = next(now);
@@ -224,12 +250,16 @@ export class FamilyService {
         if (!message || !group) break;
         try {
           // Include a small recent conversation window so replies/corrections have context.
-          // Of two messages in one second only the one already read is earlier.
+          // Of two messages in one second the first to arrive is earlier, once it has been read.
           const start = saidAt(message);
-          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1))
+          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
-            .all(group.id, message.id, start - 6 * 3600000, start, start) as unknown as Message[];
-          const context = earlier.reverse().filter(m => m.text.length < 2000);
+            .all(group.id, message.id, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
+          // A picture full of text is cut, for the words under it come first, and so is a long talk.
+          const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
+          // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.
+          const held = this.waiting(now).some(m => m.chat_id === group.id && this.awaitsAttachment(m, now));
+          const later = this.store.saidAfter([message], this.config.chunkCharacters, held);
           // A message larger than one model call is split. Every fragment is analysed and
           // their findings are collected into one decision, so an action in the first part
           // and an unrelated one in the last both survive, and neither is published until
@@ -238,7 +268,7 @@ export class FamilyService {
           for (const fragment of chunkMessages([message], this.config.chunkCharacters)) {
             // Asked anew each time: this group or another may have been turned off meanwhile.
             if (!this.chatIds.includes(group.id)) throw new StaleMessage();
-            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context));
+            analyses.push(await this.model.analyze(fragment, { ...this.context(group, now), knownEvents: this.shownEvents(group, now) }, context, later));
           }
           // A history sync delivers the newest messages first: what was said before this one, and
           // has only now arrived, is read before it.
@@ -251,7 +281,7 @@ export class FamilyService {
             // The work was computed against these exact revisions. If any was edited or
             // completed while the model was running, the result is abandoned and the
             // corrected text is left pending for a fresh analysis.
-            if (!this.store.complete(message, context)) throw new StaleMessage();
+            if (!this.store.complete(message, [...context, ...later])) throw new StaleMessage();
             for (const analysis of analyses) this.record(group, analysis, now);
             if (!current.alerts || !this.recipients.length) return;
 
@@ -260,7 +290,7 @@ export class FamilyService {
             // identity. Re-running a message that never committed cannot deliver twice.
             const decision = hash(`${group.id}:${message.id}:${message.revision}`);
             for (const [ordinal, finding] of this.decide(message, analyses, this.audience(current), now).entries()) {
-              this.tell(current, finding, `alert:${decision}:${ordinal}`, saidAt(message), now);
+              this.tell(current, finding, `alert:${decision}:${ordinal}`, message, now);
             }
           });
           this.failed.delete(message.id);
@@ -309,10 +339,11 @@ export class FamilyService {
   }
   /**
    * More of what parents say about a matter they raised. It is news again only as an
-   * emergency: the first one while nobody has answered, or one that follows an answer.
+   * emergency: the first one while nobody has answered, or one that follows an answer. One
+   * heard late, and said before the answer, has to say something the parents were not told.
    */
-  private talk(finding: Finding, event: FamilyEvent) {
-    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' || !event.urgent));
+  private talk(finding: Finding, event: FamilyEvent, at: number) {
+    return finding.basis === 'report' && event.basis !== 'announcement' && !(finding.priority === 'urgent' && (event.basis === 'answered' ? at >= event.saidAt || !!this.changeIn(finding) : !event.urgent));
   }
   /** Staff speaking for the first time to what parents raised. */
   private answers(finding: Finding, event: FamilyEvent) { return finding.basis !== 'report' && event.basis === 'report'; }
@@ -388,7 +419,8 @@ export class FamilyService {
    * A queued message speaks for exactly one event, so that taking it back or changing it
    * never touches what another child's parents were told.
    */
-  private tell(group: Group, finding: Finding, key: string, at: number, now: number) {
+  private tell(group: Group, finding: Finding, key: string, message: Message, now: number) {
+    const at = saidAt(message);
     const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
     const dueAt = Number.isFinite(due) ? due : null;
     const urgent = finding.priority === 'urgent';
@@ -398,7 +430,10 @@ export class FamilyService {
     const audience = this.audience(group);
     const events = (finding.event && this.knownEvents(now).get(finding.event)) || [];
     const untold = audience.filter(child => !events.some(e => !e.children.length || e.children.includes(child)));
-    const detail = this.said(finding, finding.detail);
+    // A quarter past may be heard as noon, and nobody sees that in a text. It stays with the words
+    // for as long as they are repeated.
+    const say = (text: string) => text && message.kind === 'audio' ? `${this.said(finding, text)}\nИз голосового сообщения: время и имена могли расслышаться неверно.` : this.said(finding, text);
+    const detail = say(finding.detail);
     // After an outage the news may be days old, and has to say so.
     const late = this.day(at) < this.day(now) ? [`Написано ${moment(this.config, at)}.`] : [];
     // The model read every version before it wrote, so its words may repeat any of them.
@@ -413,11 +448,11 @@ export class FamilyService {
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail, ...late], urgent);
     }
     for (const event of this.toldFor(events, audience)) {
-      if (this.talk(finding, event)) continue;
+      if (this.talk(finding, event, at)) continue;
       const answer = this.answers(finding, event);
       const emergency = finding.basis === 'report' && event.basis !== 'announcement';
       const whole = answer || emergency;
-      const news = whole ? detail : this.said(finding, this.changeIn(finding));
+      const news = whole ? detail : say(this.changeIn(finding));
       if (!news) continue;
       const line = whole ? news : `Изменилось: ${news}`;
       const history = `${event.title}. ${event.told}`;

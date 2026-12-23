@@ -34,7 +34,7 @@ export function buildApi(service: FamilyService, token: string, whatsapp?: Whats
   });
   app.get('/healthz', async () => ({ status: 'ok' }));
   app.get('/status', async () => ({ ...service.store.stats(), whatsapp: service.store.get('wa:status', 'disabled'), lastError: service.store.get('wa:lastError', null),
-    modelConfigured: service.store.get('model:configured', false), telegramConfigured: service.store.get('telegram:configured', false),
+    modelConfigured: service.store.get('model:configured', false), attachments: Object.fromEntries([...service.reads].map(kind => [kind, service.store.get(`attachments:${kind}:error`, null) ?? 'ok'])), telegramConfigured: service.store.get('telegram:configured', false),
     lastConnected: service.store.get('wa:lastConnected', null), workerError: service.store.get('worker:error', null),
     telegramError: service.store.get('telegram:pollError', null),
     schedules: service.config.digests.map(d => ({ ...d, state: service.store.get(`schedule:${d.name}`, null), error: service.store.get(`schedule:${d.name}:error`, null) })) }));

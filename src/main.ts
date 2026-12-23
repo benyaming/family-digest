@@ -7,6 +7,7 @@ import { JsonModel } from './llm.js';
 import { FamilyService } from './service.js';
 import { Telegram } from './telegram.js';
 import { WhatsApp } from './whatsapp.js';
+import { AttachmentReader, PictureModel, VoiceModel } from './attachments.js';
 import { Scheduler } from './scheduler.js';
 import { watchOutages } from './outage.js';
 import { buildApi } from './api.js';
@@ -20,6 +21,11 @@ const store = new Store(join(env.dataDir, 'family.sqlite'));
 store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
 const service = new FamilyService(store, config, new JsonModel(env), env.telegramChats);
+const readers = [
+  ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env), log)] : []),
+  ...(env.speechModel ? [new AttachmentReader(service, 'audio', new VoiceModel(env), log)] : []),
+];
+service.reads = new Set(readers.map(r => r.kind));
 const whatsapp = new WhatsApp(service, log.child({ component: 'whatsapp' }));
 const telegram = new Telegram(service, env, fetch, whatsapp), scheduler = new Scheduler(service);
 const api = buildApi(service, env.apiToken, whatsapp);
@@ -31,6 +37,8 @@ async function work() {
   if (working || stopping) return;
   working = true;
   try {
+    // An alert this old is not sent any more, and nothing is kept for longer, even when reading was turned off.
+    store.expireAttachments(Date.now() - config.alertMaxAgeHours * 3600000);
     if (env.llmModel) {
       try {
         await service.analyzePending();
@@ -60,12 +68,14 @@ const workerTimer = setInterval(() => track(work()), config.alertPollSeconds * 1
 const outageTimer = setInterval(() => {
   try { watchOutages(service); } catch { log.warn('Outage check failed; retrying in a minute.'); }
 }, 60000);
+// On its own as well: a dozen photos of a party take minutes, and other chats need not wait for them.
+const readerTimer = setInterval(() => { for (const reader of readers) track(reader.tick().catch(() => log.warn({ kind: reader.kind }, 'Reading attachments failed; retrying.'))); }, 5000);
 const deliveryTimer = setInterval(() => track(telegram.deliver()), 2000);
 async function stop() {
   if (stopping) return;
   stopping = true;
-  clearInterval(workerTimer); clearInterval(outageTimer); clearInterval(deliveryTimer);
-  telegram.stop(); whatsapp.stop();
+  clearInterval(workerTimer); clearInterval(outageTimer); clearInterval(readerTimer); clearInterval(deliveryTimer);
+  telegram.stop(); whatsapp.stop(); for (const reader of readers) reader.stop();
   // Exit if an external model request fails to settle in the Docker grace period.
   const force = setTimeout(() => process.exit(1), 25000).unref();
   await api.close();

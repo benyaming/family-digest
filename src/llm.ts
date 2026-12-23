@@ -23,8 +23,8 @@ export function validateSources(ids: string[], messages: Message[]) {
 // handing validation an unbounded body.
 export const MAX_MODEL_RESPONSE_BYTES = 2 * 1024 * 1024;
 // A body left unread holds its connection until garbage collection, so every refusal drains it.
-const discard = (response: Response) => response.body?.cancel().catch(() => {});
-async function readCapped(response: Response, limit: number) {
+export const discard = (response: Response) => response.body?.cancel().catch(() => {});
+export async function readCapped(response: Response, limit: number) {
   const declared = Number(response.headers.get('content-length'));
   if (declared > limit) { await discard(response); throw new Error('Model response is too large'); }
   const reader = response.body?.getReader();
@@ -71,7 +71,7 @@ export class JsonModel implements Model {
             headers: { 'content-type': 'application/json', ...(this.env.llmApiKey ? { authorization: `Bearer ${this.env.llmApiKey}` } : {}) },
             body: JSON.stringify({ model: this.env.llmModel,
               ...(this.env.llmJsonMode ? { response_format: { type: 'json_object' } } : {}),
-              messages: [{ role: 'system', content: `${safety}\n${instruction}` }, { role: 'user', content: JSON.stringify(data) }],
+              messages: [{ role: 'system', content: `${safety}\n${instruction}` }, { role: 'user', content: JSON.stringify(data, (key, value) => key.startsWith('attachment') ? undefined : value) }],
             }),
           }).catch(e => { throw e?.name === 'TimeoutError' ? e : new ModelUnavailable('Model API is unreachable', { cause: e }); });
           if (!response.ok) {
@@ -97,9 +97,10 @@ export class JsonModel implements Model {
     this.tail = result.catch(() => {});
     return result;
   }
-  async analyze(messages: Message[], context: unknown, earlier: Message[] = []) {
+  async analyze(messages: Message[], context: unknown, earlier: Message[] = [], later: Message[] = []) {
     const result = await this.json(analysisSchema, `Summarize all substantive topics and explicit parent actions. Collapse chatter, greetings and repeated reminders.
-messages are new and all of them have to be accounted for. earlier, when present, is what was said just before: use it only to understand the new messages, and never make a finding of what only earlier says.
+messages are new and all of them have to be accounted for. earlier, when present, is what was said just before: use it only to understand the new messages, and never make a finding of what only earlier says.${later.length ? `
+later is what else was said since the first of the new messages, and it is dealt with by itself: never make a finding of what only later says. Take it and the new messages in the order of their timestamps, and tell the new ones as they stand after all of it. What later calls off leaves nothing to do and is routine, unless knownEvents shows the parents were told of it. What later changes is told only as changed. The sources of a finding always include the new message it is about.` : ''}
 Every new post that asks something of parents or children gets its finding; naming it in the overview is not enough.
 Use latest corrections within the provided context. Do not call ordinary discussions or distant events urgent.
 Only urgent means immediate safety or a same-day operational change needing attention right now.
@@ -117,10 +118,10 @@ A told entry with basis "report" is a matter parents raised. When staff or an or
 Never pretend to read or hear an attachment without text. Only the overview may say its content is unavailable; it is not a finding.
 Extract durable class/teacher/activity facts as memory candidates, never infer a child's identity from a casual mention.
 Schema (all fields required): {"overview":"brief topic overview", "findings":[{"title":"short title","detail":"what parents need to know/do, include dates","priority":"routine|important|urgent","actionable":true,"confidence":0.95,"basis":"announcement|report|question","event":"known event id or null","changed":[],"change":null,"eventKey":"stable lowercase identity of this action: class/subject/date","dueAt":"ISO8601 timestamp with timezone offset or null","sources":["message ID"]}],"memories":[{"key":"stable fact key","value":"durable fact","sources":["message ID"]}]}.
-Use empty arrays for no findings or no memory. Include routine topics in overview, actionable and significant topics in findings.`, { context, earlier, messages });
+Use empty arrays for no findings or no memory. Include routine topics in overview, actionable and significant topics in findings.`, { context, earlier, messages, ...(later.length ? { later } : {}) });
     // An invented ID beside a real one costs nothing: the claim still has its evidence. A
     // claim left with none is refused, along with the reply that made it.
-    const evidence = [...earlier, ...messages];
+    const evidence = [...earlier, ...messages, ...later];
     const valid = new Set(evidence.map(m => m.id));
     for (const item of [...result.findings, ...result.memories]) {
       const supported = item.sources.filter(id => valid.has(id));

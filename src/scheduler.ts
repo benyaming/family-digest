@@ -31,7 +31,7 @@ export class Scheduler {
       for (const schedule of config.digests) {
         const key = `schedule:${schedule.name}`;
         const signature = `${schedule.cron}:${config.timezone}`;
-        let state = store.get<{ signature: string; next: number; from: number; seen?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
+        let state = store.get<{ signature: string; next: number; from: number; seen?: number; readUpTo?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
         if (state.signature !== signature) state = { ...state, signature, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
         const from = state.from || now - config.initialDigestHours * 3600000;
         if (now >= state.next && config.skipRestDays) {
@@ -44,13 +44,13 @@ export class Scheduler {
         store.set(key, state);
         if (now < state.next || now < state.retryAt) continue;
         // WhatsApp may deliver a message days after it was said. What arrives after this digest
-        // belongs to the next one, whenever it was said.
-        const seen = store.lastArrived(), next = nextRun(schedule.cron, config.timezone, now);
+        // belongs to the next one, whenever it was said, and so does an attachment read after it.
+        const seen = store.lastArrived(), readUpTo = store.lastRead(), next = nextRun(schedule.cron, config.timezone, now);
         try {
-          const summary = await this.service.summarize(from, now, undefined, state.seen);
+          const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo);
           store.transaction(() => {
             if (summary.messageCount) for (const recipient of this.service.recipients) store.enqueue(`digest:${schedule.name}:${state.next}`, recipient, summary.text, true, false, now);
-            store.set(key, { signature, next, from: now, seen, retryAt: 0, attempts: 0 });
+            store.set(key, { signature, next, from: now, seen, readUpTo, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, null);
           });
         } catch (error) {
@@ -72,7 +72,7 @@ export class Scheduler {
           const at = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
           const notice = `⚠️ Сводка «${schedule.name}» не сформирована за период ${at(from)} — ${at(now)} (попыток: ${attempts}). Период пропущен, следующая сводка выйдет по расписанию. Сообщения сохранены: запросите их командой /summary за нужный период.`;
           store.transaction(() => {
-            store.set(key, { signature, next, from: now, seen, retryAt: 0, attempts: 0 });
+            store.set(key, { signature, next, from: now, seen, readUpTo, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, `Digest failed ${attempts} time(s); the period was skipped to keep later digests running. Check model configuration and message limits.`);
             for (const recipient of this.service.recipients) store.enqueue(`digest-skipped:${schedule.name}:${state.next}`, recipient, notice, false, false, now);
           });

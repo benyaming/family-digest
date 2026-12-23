@@ -1,8 +1,22 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import type { FamilyEvent, IncomingMessage, Message, Memory } from './types.js';
+import { saidAt, type AttachmentState, type FamilyEvent, type IncomingMessage, type Memory, type Message } from './types.js';
 
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+const messageId = (chatId: string, externalId: string) => hash(`${chatId}\0${externalId}`).slice(0, 20);
+export const DELETED = '[Сообщение удалено]';
+/** What stands for a picture nobody wrote a word under, or for a voice message, until it is read. */
+export const UNREAD_PICTURE = '[Изображение: содержимое не распознано]', UNREAD_VOICE = '[Голосовое сообщение: не расшифровано]';
+// Of dates written in Hebrew letters about half were misread in real pictures, and hardly any written in digits.
+const PICTURE_WORDS = '[Текст на картинке, даты еврейскими буквами могут быть прочитаны неточно]', PHOTO = '[Фотография без текста]';
+const VOICE_WORDS = '[Голосовое сообщение, расшифровка может быть неточной]', SILENCE = '[Голосовое сообщение без слов]';
+/** What a message says once its attachment is read: the sender's own words first, then the attachment's. */
+function wording(said: string, kind: string, attachment?: { state: AttachmentState; text: string }) {
+  if (attachment?.state !== 'read' && attachment?.state !== 'wordless') return said;
+  const caption = said === UNREAD_PICTURE || said === UNREAD_VOICE ? '' : said, voice = kind === 'audio';
+  if (attachment.state === 'wordless') return caption || (voice ? SILENCE : PHOTO);
+  return [caption, `${voice ? VOICE_WORDS : PICTURE_WORDS}\n${attachment.text}`].filter(Boolean).join('\n');
+}
 const PARTICLES = ['ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש'];
 // Hebrew attaches the article and prepositions to the word, so "אישורים" and "האישורים"
 // are unrelated FTS tokens and a prefix search cannot reach backwards past the ה. Search
@@ -61,6 +75,12 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text ON messages BEGIN
         INSERT INTO messages_fts(messages_fts,rowid,text) VALUES('delete',old.rowid,old.text);
         INSERT INTO messages_fts(rowid,text) VALUES(new.rowid,new.text); END;
+      CREATE TABLE IF NOT EXISTS attachments (
+        message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        source TEXT, state TEXT NOT NULL DEFAULT 'waiting', text TEXT NOT NULL DEFAULT '',
+        received_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, read_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS attachments_state ON attachments(state, next_at);
       CREATE TABLE IF NOT EXISTS memory (key TEXT PRIMARY KEY, value TEXT NOT NULL, confirmed INTEGER NOT NULL, sources TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS analyses (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL, result TEXT NOT NULL);
@@ -126,18 +146,105 @@ export class Store {
   set(key: string, value: unknown) {
     this.db.prepare('INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)').run(key, JSON.stringify(value));
   }
-  insert(m: IncomingMessage): boolean {
-    const id = hash(`${m.chatId}\0${m.externalId}`).slice(0, 20);
-    return !!this.db.prepare(`INSERT OR IGNORE INTO messages
+  insert(m: IncomingMessage, now = Date.now()): boolean {
+    const id = messageId(m.chatId, m.externalId);
+    const inserted = !!this.db.prepare(`INSERT OR IGNORE INTO messages
       (id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed) VALUES(?,?,?,?,?,?,?,?,?)`)
       .run(id, m.chatId, m.externalId, m.sender, m.timestamp, m.text, m.kind || 'text', +!!m.historical, +!!m.historical).changes;
+    if (inserted && m.attachment && !m.historical) this.db.prepare('INSERT INTO attachments(message_id,source,received_at) VALUES(?,?,?)').run(id, m.attachment, now);
+    return inserted;
   }
-  /** What was said in a period, and, with `after`, what was said before it but arrived later than that row. */
-  messages(from: number, to: number, chats: string[], limit = 20001, after = Number.MAX_SAFE_INTEGER): Message[] {
+  /**
+   * What was said in a period, and what was said before it but is news all the same: with `after`,
+   * what arrived later than that row, and with `readAfter`, an attachment read later than that moment.
+   */
+  messages(from: number, to: number, chats: string[], limit = 20001, after = Number.MAX_SAFE_INTEGER, readAfter = Number.MAX_SAFE_INTEGER): Message[] {
     if (!chats.length) return [];
-    return this.db.prepare(`SELECT * FROM messages WHERE timestamp<? AND (timestamp>=? OR (rowid>? AND historical=0)) AND chat_id IN (${chats.map(() => '?')}) ORDER BY timestamp,rowid LIMIT ?`)
-      .all(to, from, after, ...chats, limit) as unknown as Message[];
+    return this.db.prepare(`SELECT m.*,a.state attachment FROM messages m LEFT JOIN attachments a ON a.message_id=m.id
+      WHERE m.timestamp<? AND (m.timestamp>=? OR (m.rowid>? AND m.historical=0) OR (a.state='read' AND a.read_at>?)) AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY m.timestamp,m.rowid LIMIT ?`)
+      .all(to, from, after, readAfter, ...chats, limit) as unknown as Message[];
   }
+  /** The attachment of a kind to try next: those not tried yet first, then those whose time to try again has come. */
+  nextAttachment(kind: string, chats: string[], now = Date.now()) {
+    if (!chats.length) return;
+    return this.db.prepare(`SELECT m.id,m.chat_id chatId,a.source,a.attempts FROM attachments a JOIN messages m ON m.id=a.message_id
+      WHERE a.state='waiting' AND a.next_at<=? AND m.kind=? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY a.next_at,a.received_at,m.timestamp,m.rowid LIMIT 1`)
+      .get(now, kind, ...chats) as unknown as { id: string; chatId: string; source: string; attempts: number } | undefined;
+  }
+  /** Whether an attachment is still to be read. Its message may have been deleted meanwhile. */
+  unreadAttachment(id: string) { return !!this.db.prepare("SELECT 1 FROM attachments WHERE message_id=? AND state='waiting'").get(id); }
+  retryAttachment(id: string, attempts: number, nextAt: number) { this.db.prepare('UPDATE attachments SET attempts=?,next_at=? WHERE message_id=?').run(attempts, nextAt, id); }
+  /**
+   * Ends the reading of an attachment and forgets how to fetch it. Its words become a new wording
+   * of the message, still said when the message was, and are read like any other. One without
+   * words, sent without any, says nothing, so there is nothing to read. Returns false when the
+   * message was deleted meanwhile.
+   */
+  finishAttachment(id: string, state: Exclude<AttachmentState, 'waiting'>, text = '', now = Date.now()) {
+    return this.transaction(() => {
+      // Always later than the one before, so that a digest can tell what it has not seen.
+      if (this.db.prepare("UPDATE attachments SET state=?,text=?,read_at=?,source=NULL WHERE message_id=? AND state='waiting'").run(state, text, Math.max(now, this.lastRead() + 1), id).changes !== 1) return false;
+      const message = this.db.prepare('SELECT text,kind FROM messages WHERE id=?').get(id) as unknown as Message;
+      const told = wording(message.text, message.kind, { state, text });
+      if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=?,revision=revision+1 WHERE id=?').run(told, +(state === 'wordless'), id);
+      return true;
+    });
+  }
+  /**
+   * What was said in a chat after some of its messages and has been read already: they were
+   * delivered late, or their attachments took long to read, and may have been called off since.
+   * With `pending`, what is still to be read as well.
+   * When it is more than so many characters, what stands closest under any of them is kept first,
+   * and with it the newest. "Cancelled, sorry!" stands right under what it calls off; what comes
+   * days later has to name it, and so was understood, and told, when it was read.
+   */
+  saidAfter(messages: Message[], characters: number, pending = false): Message[] {
+    const first = messages.reduce((a, b) => saidAt(b) < saidAt(a) ? b : a);
+    const own = new Set(messages.map(m => m.id)), times = messages.map(saidAt).sort((a, b) => a - b);
+    const rows = (this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,substr(text,1,1999) text,kind,historical,analyzed,revision,edited_at FROM messages
+      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?) 
+        AND (coalesce(edited_at,timestamp)>? OR (coalesce(edited_at,timestamp)=? AND rowid>(SELECT rowid FROM messages WHERE id=?))) ORDER BY coalesce(edited_at,timestamp),rowid`)
+      .all(first.chat_id, +pending, DELETED, PHOTO, SILENCE, times[0]!, times[0]!, first.id) as unknown as Message[]).filter(m => !own.has(m.id));
+    let under = 0, room = characters;
+    const ranked = rows.map((row, i) => {
+      while (times.length && times[0]! <= saidAt(row)) { times.shift(); under = 0; }
+      return { row, rank: Math.min(under++, rows.length - 1 - i) };
+    }).sort((a, b) => a.rank - b.rank);
+    const kept = new Set(ranked.filter(({ row }) => {
+      const size = JSON.stringify(row).length;
+      if (size > room) return false;
+      room -= size;
+      return true;
+    }).map(({ row }) => row.id));
+    return rows.filter(row => kept.has(row.id));
+  }
+  /** Gives up on attachments nobody could read for so long that they are no longer to be had. */
+  expireAttachments(before: number) { this.db.prepare("UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND received_at<?").run(before); }
+  /** Whoever turns a group off expects no more of it to be read, what already waits included. */
+  abandonAttachments(chats: string[]) {
+    this.db.prepare(`UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND message_id IN (SELECT id FROM messages WHERE chat_id IN (${chats.map(() => '?')}))`).run(...chats);
+  }
+  /**
+   * Gives a stored message new words. Only an edit that changes them is a new revision. WhatsApp
+   * can redeliver the same edit, and treating a replay as a revision would reopen completed work
+   * and let a reworded re-analysis alert the family about a message that never changed. An
+   * earlier edit redelivered after a later one is a replay too. The sender's clock may run behind
+   * the server's, so an edit is never taken to be older than its message. A deletion settles, and
+   * takes the attachment with it.
+   */
+  edit(chatId: string, externalId: string, said: string, at: number, deleted = false) {
+    const id = messageId(chatId, externalId);
+    this.transaction(() => {
+      if (deleted) this.db.prepare('DELETE FROM attachments WHERE message_id=?').run(id);
+      const read = this.db.prepare('SELECT m.kind,a.state,a.text FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.message_id=?').get(id) as { kind: string; state: AttachmentState; text: string } | undefined;
+      const text = read ? wording(said, read.kind, read) : said;
+      this.db.prepare(`UPDATE messages SET text=?,analyzed=?,edited_at=max(?,timestamp),revision=revision+1
+        WHERE id=? AND text<>? AND (? OR edited_at IS NULL OR edited_at<=max(?,timestamp))`)
+        .run(text, +deleted, at, id, text, +deleted, at);
+    });
+  }
+  /** When an attachment was last read. */
+  lastRead() { return Number(this.db.prepare('SELECT coalesce(max(read_at),0) n FROM attachments').get()!.n); }
   lastArrived() { return Number(this.db.prepare('SELECT coalesce(max(rowid),0) n FROM messages').get()!.n); }
   pending(chats: string[], limit = 2000): Message[] {
     if (!chats.length) return [];
@@ -146,11 +253,12 @@ export class Store {
     // starve newer messages in every other chat until that backlog ages out. The limit is more
     // than two weeks of messages, so what an outage held back is read in one go. Returned in the
     // order they were said; of two messages in one second, the first to arrive was said first.
-    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,text,kind,historical,analyzed,revision,edited_at FROM (
+    return this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,m.text,kind,historical,analyzed,revision,edited_at,
+        a.state attachment,a.received_at attachment_at FROM (
         SELECT *, rowid arrived, ROW_NUMBER() OVER (PARTITION BY chat_id ORDER BY timestamp,rowid) turn FROM messages
         WHERE analyzed=0 AND historical=0 AND chat_id IN (${chats.map(() => '?')})
         ORDER BY turn,timestamp,arrived LIMIT ?
-      ) ORDER BY coalesce(edited_at,timestamp),arrived`)
+      ) m LEFT JOIN attachments a ON a.message_id=m.id ORDER BY coalesce(edited_at,timestamp),arrived`)
       .all(...chats, limit) as unknown as Message[];
   }
   /**
@@ -249,7 +357,7 @@ export class Store {
   }
   stats() {
     const count = (table: string, where = '') => Number(this.db.prepare(`SELECT count(*) n FROM ${table} ${where}`).get()!.n);
-    return { messages: count('messages'), memory: count('memory'), pendingAnalysis: count('messages', 'WHERE analyzed=0 AND historical=0'),
+    return { messages: count('messages'), memory: count('memory'), pendingAnalysis: count('messages', 'WHERE analyzed=0 AND historical=0'), pendingAttachments: count('attachments', "WHERE state='waiting'"),
       pendingDelivery: count('outbox', 'WHERE sent_at IS NULL'), deliveryFailures: count('outbox', 'WHERE sent_at IS NULL AND attempts>0') };
   }
   prune(days: number, now = Date.now()) {

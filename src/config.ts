@@ -54,6 +54,11 @@ export function loadEnv() {
   if (e.TELEGRAM_BOT_TOKEN && (!telegramChats.length || !telegramUsers.length)) {
     throw new Error('Telegram requires both TELEGRAM_CHAT_IDS and TELEGRAM_USER_IDS');
   }
+  const visionBaseUrl = (e.VISION_BASE_URL || '').replace(/\/$/, ''), visionModel = e.VISION_MODEL || '';
+  // No default and no fallback to the provider above: these are pictures and voices of children, and where they go is chosen on purpose.
+  if (!visionBaseUrl !== !visionModel) throw new Error('Reading pictures requires both VISION_BASE_URL and VISION_MODEL');
+  const speechBaseUrl = (e.SPEECH_BASE_URL || '').replace(/\/$/, ''), speechModel = e.SPEECH_MODEL || '';
+  if (!speechBaseUrl !== !speechModel) throw new Error('Reading voice messages requires both SPEECH_BASE_URL and SPEECH_MODEL');
   return {
     dataDir: resolve(e.DATA_DIR || 'data'), apiToken,
     host: e.HOST || '127.0.0.1', port: z.coerce.number().int().min(1).max(65535).parse(e.PORT || 8080),
@@ -61,6 +66,8 @@ export function loadEnv() {
     llmBaseUrl: (e.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, ''),
     llmApiKey: e.LLM_API_KEY || '', llmModel: e.LLM_MODEL || '',
     llmJsonMode: e.LLM_JSON_MODE !== 'false',
+    visionBaseUrl, visionApiKey: e.VISION_API_KEY || '', visionModel,
+    speechBaseUrl, speechApiKey: e.SPEECH_API_KEY || '', speechModel, speechLanguage: e.SPEECH_LANGUAGE || '',
     telegramToken: e.TELEGRAM_BOT_TOKEN || '', telegramChats, telegramUsers,
   };
 }
