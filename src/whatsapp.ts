@@ -3,7 +3,7 @@ import makeWASocket, { BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, 
 import pino from 'pino';
 import type { Logger } from 'pino';
 import type { Store } from './db.js';
-import { heardUntil } from './outage.js';
+import { lastHeard } from './outage.js';
 import type { FamilyService } from './service.js';
 
 // Transactional session storage: credentials and Signal keys survive container restarts.
@@ -263,7 +263,7 @@ export class WhatsApp {
   /** The next device linked here is a new one, and has missed what was said since this one was heard. */
   private forgetSession() {
     const { store } = this.service;
-    store.set('wa:missedSince', heardUntil(this.service));
+    store.set('wa:missedSince', lastHeard(store));
     store.db.exec('DELETE FROM wa_auth');
     store.set('wa:groups', []);
   }

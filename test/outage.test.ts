@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { heardUntil, watchOutages } from '../src/outage.js';
+import { lastHeard, watchOutages } from '../src/outage.js';
 import { Scheduler } from '../src/scheduler.js';
-import { ModelUnavailable, type Message } from '../src/types.js';
+import type { Message } from '../src/types.js';
 import { proto } from '@whiskeysockets/baileys';
 import { Telegram } from '../src/telegram.js';
 import { sqliteAuth, WhatsApp } from '../src/whatsapp.js';
-import { setup, fixture, now, group, analysis } from './helpers.js';
+import { setup, fixture, now, group, analysis, reachable } from './helpers.js';
 
 const minute = 60000, hour = 60 * minute, day = 24 * hour, awake = hour;
 type Service = ReturnType<typeof setup>['service'];
@@ -98,22 +98,18 @@ test('a service that was never linked reports no outage', () => {
 test('a version that did not keep the time yet goes by the last connection', () => {
   const { service, store } = setup();
   whatsapp(service, 'needs_attention:401', now - 5 * hour); watchOutages(service, now, awake);
-  assert.equal(heardUntil(service, now), now - 5 * hour);
+  assert.equal(lastHeard(store), now - 5 * hour);
   assert.match(texts(service)[0]!, /последняя связь была 7 сентября в 10:00/); store.close();
 });
-test('a clock running behind neither moves back what was heard nor hides it', () => {
+test('a clock running behind does not move back what was heard', () => {
   const { service, store } = setup();
   whatsapp(service, 'connected', now - day); watchOutages(service, now, awake);
   whatsapp(service, 'connected', now - day - 3 * hour); watchOutages(service, now - 3 * hour, awake);
-  whatsapp(service, 'connecting');
-  assert.equal(heardUntil(service, now + hour), now);
-  assert.equal(heardUntil(service, now - hour), now - hour, 'never ahead of the clock');
-  assert.equal(heardUntil(service, now + 30 * day), now + 16 * day, 'and never further back than messages are read');
-  store.close();
+  assert.equal(lastHeard(store), now); store.close();
 });
-test('a model outage is told once with what waits, and once when messages are read again', async () => {
+test('a model outage is told once with what waits, and once when it answers again', async () => {
   let down = true;
-  const { service, store } = setup({ analyze: async messages => { if (down) throw new ModelUnavailable('down'); return { overview: '', memories: [], findings: [] }; } });
+  const { service, store } = setup(reachable(() => down));
   service.ingest([fixture('a'), fixture('b')]);
   for (const at of [0, hour, 2.9 * hour]) { await assert.rejects(service.analyzePending(now + at)); watchOutages(service, now + at, awake); }
   assert.deepEqual(texts(service), []);
@@ -126,29 +122,16 @@ test('a model outage is told once with what waits, and once when messages are re
   await service.analyzePending(now + 5 * hour);
   for (const at of [5, 6]) watchOutages(service, now + at * hour, awake);
   assert.equal(texts(service).length, 2);
-  assert.match(texts(service)[1]!, /^✅ Сообщения снова разбираются/); store.close();
+  assert.match(texts(service)[1]!, /^✅ Модель снова отвечает/); store.close();
 });
-test('an outage is a model that does not answer, not one that cannot read a message', async () => {
-  for (const [error, expected] of [[new Error('Model API returned HTTP 400'), null], [new DOMException('timed out', 'TimeoutError'), now], [new ModelUnavailable('HTTP 503'), now]] as const) {
-    const { service, store } = setup({ analyze: async () => { throw error; } });
-    service.ingest([fixture('a')]);
-    await assert.rejects(service.analyzePending(now));
-    assert.equal(store.get('model:failingSince', null), expected, error.message); store.close();
-  }
+test('a short fault followed by a message the model refuses is not an outage', async () => {
+  let down = true;
+  const { service, store } = setup(reachable(() => down, { analyze: async () => { throw new Error('HTTP 400'); } }));
+  service.ingest([fixture('a')]);
+  for (let i = 0; i < 240; i++) { await service.analyzePending(now + i * minute).catch(() => {}); down = false; watchOutages(service, now + i * minute, awake); }
+  assert.deepEqual(texts(service), []); store.close();
 });
-test('neither a bad answer nor a timeout after an outage lets a chat go on without its message', async () => {
-  for (const error of [new Error('Model returned empty or truncated output'), new DOMException('timed out', 'TimeoutError')]) {
-    let fail: Error | null = new ModelUnavailable('down'); const read: string[] = [];
-    const { service, store } = setup({ analyze: async messages => { if (fail) throw fail; read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
-    service.ingest([fixture('trip', { timestamp: now - 3000 }), fixture('off', { timestamp: now - 2000 })]);
-    for (let i = 0; i < 90; i++) await assert.rejects(service.analyzePending(now + i * minute));
-    fail = error;
-    for (let i = 90; i < 92; i++) await assert.rejects(service.analyzePending(now + i * minute));
-    fail = null; await service.analyzePending(now + 92 * minute);
-    assert.deepEqual(read, ['trip', 'off'], error.message); store.close();
-  }
-});
-test('one message the model cannot read is tried ever more rarely and is not an outage', async () => {
+test('one message the model cannot read is tried ever more rarely', async () => {
   const tried: number[] = [];
   let at = now;
   const { service, store } = setup({ analyze: async messages => {
@@ -156,28 +139,32 @@ test('one message the model cannot read is tried ever more rarely and is not an 
     return { overview: '', memories: [], findings: [] };
   } });
   service.ingest([fixture('bad')]);
-  for (let i = 0; i <= 300; i++) { at = now + i * minute; if (i === 10) service.ingest([fixture('good')]); await service.analyzePending(at).catch(() => {}); watchOutages(service, at, awake); }
+  for (let i = 0; i <= 300; i++) { at = now + i * minute; await service.analyzePending(at).catch(() => {}); watchOutages(service, at, awake); }
   assert.deepEqual(tried, [0, 1, 2, 3, 5, 9, 17, 33, 65, 125, 185, 245]);
   assert.deepEqual(texts(service), []); store.close();
 });
-test('after a model outage of hours a chat is still read in order, whenever it comes back', async () => {
-  let down = true, asked = 0; const read: string[] = [];
-  // It comes back between two requests of one pass.
-  const { service, store } = setup({ analyze: async messages => { if (down && ++asked === 201) down = false; else if (down) throw new ModelUnavailable('down'); read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });
-  service.ingest([fixture('a', { timestamp: now - 3000 }), fixture('b', { timestamp: now - 2000 }), fixture('c', { timestamp: now - 1000 })]);
-  for (let i = 0; i < 200; i++) await service.analyzePending(now + i * minute).catch(() => {});
-  assert.equal(asked, 200, 'and nothing behind the first one was asked about');
-  await service.analyzePending(now + 200 * minute);
-  assert.deepEqual(read, ['a', 'b', 'c']); store.close();
+test('after an outage everything is read in order, whenever the model comes back', async () => {
+  // It may come back between any two of its requests.
+  for (let returns = 1; returns <= 12; returns++) {
+    let asked = 0; const read: string[] = [];
+    const { service, store } = setup(reachable(() => ++asked <= returns, { analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } }),
+      { groups: [{ id: group, name: 'Класс' }, { id: 'b@g.us', name: 'Сад' }] });
+    service.ingest(['a', 'b', 'c', 'd'].map((id, i) => fixture(id, { timestamp: now - 5000 + i * 1000, ...(i % 2 ? { chatId: 'b@g.us' } : {}) })));
+    for (let i = 0; i < 10; i++) await service.analyzePending(now + i * minute).catch(() => {});
+    assert.deepEqual(read, returns % 2 ? ['b', 'd', 'a', 'c'] : ['a', 'b', 'c', 'd'], String(returns)); store.close();
+  }
 });
-test('a queue that emptied by age ends the outage without claiming that the model is back', async () => {
-  const { service, store } = setup({ analyze: async () => { throw new ModelUnavailable('down'); } });
+test('a queue that emptied by age ends the outage only when the model answers', async () => {
+  let down = true;
+  const { service, store } = setup(reachable(() => down));
   service.ingest([fixture('a')]);
   await assert.rejects(service.analyzePending(now)); watchOutages(service, now + 3 * hour, awake);
   assert.equal(texts(service).length, 1); sent(service);
-  await service.analyzePending(now + 15 * day); watchOutages(service, now + 15 * day, awake);
-  assert.equal(store.get('model:failingSince', null), null);
-  assert.equal(texts(service).length, 1); store.close();
+  for (const expected of [1, 2]) {
+    await service.analyzePending(now + 15 * day); watchOutages(service, now + 15 * day, awake);
+    assert.equal(texts(service).length, expected); down = false;
+  }
+  store.close();
 });
 test('news from an earlier day says when it was written', async () => {
   for (const [said, expected] of [[now - minute, null], [now - 2 * day, 'Написано 5 сентября в 15:00.']] as const) {
@@ -190,60 +177,59 @@ test('news from an earlier day says when it was written', async () => {
     store.close();
   }
 });
-test('a digest leaves what WhatsApp has not delivered yet to the next one, and tells nothing twice', async () => {
-  const due = Date.parse('2026-09-07T17:00:00Z'), cut = due - 5 * hour;
-  for (const [status, openedAt, first, second] of [
-    ['connected', due - day, ['early', 'late'], []],
-    // Back a minute before: it waits until everything has arrived.
-    ['connected', due - minute, ['early', 'late'], []],
-    ['reconnecting', 0, ['early'], ['late']], ['needs_attention:401', 0, ['early'], ['late']], ['disabled', 0, ['early', 'late'], []],
-  ] as const) {
-    let read: string[] = [];
-    const { service, store } = setup({ analyze: async messages => { read.push(...messages.map((m: Message) => m.external_id)); return analysis(messages); } });
-    const scheduler = new Scheduler(service);
-    await scheduler.tick(due - 6 * hour);
-    whatsapp(service, 'connected', due - day); watchOutages(service, cut, awake);
-    service.ingest([fixture('early', { timestamp: cut - hour }), fixture('late', { timestamp: cut + hour })]);
-    whatsapp(service, status, openedAt);
-    for (let at = due; at < due + 5 * minute; at += minute) await scheduler.tick(at);
-    assert.deepEqual(read, first, `${status} ${openedAt}`);
-    read = [];
-    whatsapp(service, 'connected', due + hour);
-    await scheduler.tick(due + day);
-    assert.deepEqual(read, second, `${status} ${openedAt}`);
-    store.close();
-  }
-});
-test('days without WhatsApp give no digest, and the first one after them has all of it', async () => {
-  const due = Date.parse('2026-09-07T17:00:00Z'); const read: string[] = [];
+test('every message is in exactly one digest, however late it arrives', async () => {
+  const due = Date.parse('2026-09-07T17:00:00Z'), read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(...messages.map((m: Message) => m.external_id)); return analysis(messages); } });
   const scheduler = new Scheduler(service);
   await scheduler.tick(due - hour);
-  whatsapp(service, 'connected', due - day); watchOutages(service, due - 2 * hour, awake);
-  whatsapp(service, 'reconnecting');
-  for (const days of [0, 1, 2]) await scheduler.tick(due + days * day);
-  assert.equal(store.get<any>('schedule:evening', null).next, due + 3 * day);
-  whatsapp(service, 'connected', due + 2 * day + hour);
-  service.ingest([fixture('during', { timestamp: due - hour }), fixture('later', { timestamp: due + 40 * hour })]);
-  await scheduler.tick(due + 3 * day);
-  assert.deepEqual(read, ['during', 'later']); store.close();
+  // In time; then days late, with one still said after the last digest; then nothing.
+  const arrivals = [
+    [['in time', due - 2 * hour], ['ahead of this clock', due + minute]],
+    [['before the first digest', due - 3 * hour], ['during', due + 5 * hour], ['fresh', due + 2 * day - minute]],
+    [],
+    [['very late', due - 5 * hour]],
+  ] as [string, number][][];
+  const expected = [['in time'], ['before the first digest', 'ahead of this clock', 'during', 'fresh'], [], ['very late']];
+  for (const [i, batch] of arrivals.entries()) {
+    service.ingest(batch.map(([id, timestamp]) => fixture(id, { timestamp })));
+    // Older history of a group followed in between is not news.
+    if (i === 1) service.ingest([fixture('history', { timestamp: due - 10 * hour, historical: true })]);
+    await scheduler.tick(due + 2 * i * day);
+    assert.deepEqual(read.splice(0), expected[i], String(i));
+  }
+  const digests = texts(service);
+  assert.equal(digests.length, 3, 'and none for a period without any');
+  assert.match(digests[1]!, /^Сводка · 07\.09\.2026, 17:00 — 09\.09\.2026, 20:00/, 'the period starts with the oldest of them');
+  store.close();
+});
+test('a message that arrives while a digest is being written belongs to the next one', async () => {
+  const due = Date.parse('2026-09-07T17:00:00Z'), read: string[] = [];
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(...messages.map((m: Message) => m.external_id));
+    service.ingest([fixture('meanwhile', { timestamp: due - 1000 })]);
+    return analysis(messages);
+  } });
+  const scheduler = new Scheduler(service);
+  await scheduler.tick(due - hour); service.ingest([fixture('a', { timestamp: due - hour })]);
+  await scheduler.tick(due); await scheduler.tick(due + day);
+  assert.deepEqual(read, ['a', 'meanwhile']); store.close();
 });
 test('a digest waits for a model that is away instead of giving its period up', async () => {
-  const { service, store } = setup({ analyze: async () => { throw new ModelUnavailable('down'); } }, { maxDigestAttempts: 1 });
-  service.ingest([fixture('a', { historical: true })]);
-  const scheduler = new Scheduler(service), due = Date.parse('2026-09-07T17:00:00Z');
-  await scheduler.tick(due - minute);
-  for (let at = due; at < due + 3 * hour; at += minute) await scheduler.tick(at);
-  assert.deepEqual(texts(service), []);
-  assert.equal(store.get<any>('schedule:evening', null).from, due - day);
-  // Neither is one that keeps it waiting, as long as messages meet the same.
-  service.model.analyze = async () => { throw new DOMException('timed out', 'TimeoutError'); };
-  store.set('model:failingSince', due);
-  await scheduler.tick(due + 3 * hour); assert.equal(store.get<any>('schedule:evening', null).from, due - day);
-  store.set('model:failingSince', null); service.model.analyze = async messages => analysis(messages);
-  await scheduler.tick(due + 4 * hour);
-  assert.equal(texts(service).length, 1); assert.match(texts(service)[0]!, /^Сводка/);
-  assert.equal(store.get<any>('schedule:evening', null).next, due + day); store.close();
+  const due = Date.parse('2026-09-07T17:00:00Z');
+  for (const timeout of [false, true]) {
+    let down = true;
+    const { service, store } = setup(reachable(() => down, { analyze: async messages => analysis(messages) }), { maxDigestAttempts: 1 });
+    if (timeout) { const late = async () => { throw new DOMException('timed out', 'TimeoutError'); }; const { analyze, searchTerms } = service.model; Object.assign(service.model, { analyze: (...a: Parameters<typeof analyze>) => down ? late() : analyze(...a), searchTerms: (q: string) => down ? late() : searchTerms(q) }); }
+    service.ingest([fixture('a', { historical: true })]);
+    const scheduler = new Scheduler(service);
+    await scheduler.tick(due - minute);
+    for (let at = due; at < due + 3 * hour; at += minute) await scheduler.tick(at);
+    assert.deepEqual(texts(service), []);
+    assert.equal(store.get<any>('schedule:evening', null).from, due - day);
+    down = false; await scheduler.tick(due + 3 * hour);
+    assert.equal(texts(service).length, 1); assert.match(texts(service)[0]!, /^Сводка/);
+    assert.equal(store.get<any>('schedule:evening', null).next, due + day); store.close();
+  }
 });
 /** A linked client whose socket the test speaks for. */
 async function client(service: Service) {
@@ -282,6 +268,14 @@ test('history is new only to a device linked again, and only since the last one 
     assert.deepEqual(pending(), expected, `${heard} ${syncType}`);
     assert.equal(store.stats().messages, 2);
     link.stop(); store.close();
+  }
+});
+test('a session dropped twice, or by the parents, still misses nothing', () => {
+  for (const status of ['connected', 'needs_attention:401', 'disabled', 'connecting']) {
+    const { service, store } = setup(), link = new WhatsApp(service) as any;
+    sqliteAuth(store); store.set('wa:heard', now - hour); store.set('wa:status', status);
+    link.forgetSession(); store.set('wa:status', 'disabled'); watchOutages(service, now + day, awake); link.forgetSession();
+    assert.equal(store.get('wa:missedSince', null), now - hour, status); store.close();
   }
 });
 test('nothing is told about an event while messages that may change it are being read', async () => {

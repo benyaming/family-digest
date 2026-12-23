@@ -57,9 +57,8 @@ main() {
     node --input-type=module -e 'import {loadConfig,loadEnv} from "/app/dist/config.js"; loadConfig(); loadEnv();' \
     || { echo "the new image rejects these settings; the service was not touched" >&2; exit 1; }
 
-  # A verified copy before anything changes, taken while the service runs and made by the new
-  # image, which also proves that it can read the current database. The data mount is writable
-  # on purpose: reading a WAL database needs its -shm file.
+  # A verified copy before anything changes, taken while the service runs. The data mount is
+  # writable on purpose: reading a WAL database needs its -shm file.
   local copy=""
   if [[ -s data/family.sqlite ]]; then
     copy="$dir/backups/predeploy-$stamp.sqlite"

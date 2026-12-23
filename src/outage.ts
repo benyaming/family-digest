@@ -10,20 +10,8 @@ const CATCH_UP = 2 * MINUTE;
 /** A machine that was off is given time to connect before its own absence is reported. */
 const START_UP = 10 * MINUTE;
 
-const waStatus = (store: Store) => store.get<string>('wa:status', 'disabled');
-const openedAt = (store: Store) => Date.parse(store.get('wa:lastConnected', '')) || null;
 /** The last time everything said so far had reached us, or null before the first connection. */
-const lastHeard = (store: Store) => store.get<number | null>('wa:heard', null) ?? openedAt(store);
-/** Connected, but what was said meanwhile may still be on its way: worth waiting a moment for. */
-export function catchingUp({ store }: FamilyService, now = Date.now()) {
-  return waStatus(store) === 'connected' && now - (openedAt(store) ?? 0) < CATCH_UP;
-}
-/** Until when everything said in the groups has reached us. What was said later may still come. */
-export function heardUntil(service: FamilyService, now = Date.now()): number {
-  const { store, config } = service, status = waStatus(store);
-  if (status === 'disabled' || (status === 'connected' && !catchingUp(service, now))) return now;
-  return Math.max(Math.min(lastHeard(store) ?? now, now), now - config.alertMaxAgeHours * HOUR);
-}
+export const lastHeard = (store: Store) => store.get<number | null>('wa:heard', null) ?? (Date.parse(store.get('wa:lastConnected', '')) || null);
 /**
  * Tells the parents once when their messages have stopped coming or being read, and once when
  * that is over: silence from this service otherwise looks the same as a quiet day.
@@ -49,10 +37,10 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
       }
     });
   };
-  const status = waStatus(store);
+  const status = store.get<string>('wa:status', 'disabled');
   if (status === 'disabled') { end('wa', null); end('unlinked', null); }
   else if (status === 'connected') {
-    if (!catchingUp(service, now)) {
+    if (now - Date.parse(store.get('wa:lastConnected', '')) >= CATCH_UP) {
       // Only forwards: after a power cut the clock may run behind until it is synchronised.
       store.set('wa:heard', Math.max(now, store.get('wa:heard', 0)));
       const over = '✅ WhatsApp снова на связи. Разбираю то, что накопилось.';
@@ -70,7 +58,7 @@ export function watchOutages(service: FamilyService, now = Date.now(), upFor = p
     }
   }
   const failing = store.get<number | null>('model:failingSince', null);
-  if (failing === null) end('model', store.get('model:readAt', 0) > (told('model') ?? 0) ? '✅ Сообщения снова разбираются. Догоняю то, что накопилось.' : null);
+  if (failing === null) end('model', '✅ Модель снова отвечает. Разбираю то, что накопилось.');
   else if (now - failing >= OUTAGE) {
     begin('model', failing, `⚠️ Модель не отвечает с ${moment(config, failing)}, ждут разбора: ${store.pending(service.chatIds).length}. Уведомлений и сводок пока не будет. Когда заработает, разберу всё, что накопилось.`);
   }

@@ -35,8 +35,8 @@ export function moment(c: Config, at: number): string {
 export class FamilyService {
   /** Whether a change to what was just told may be about to be read. */
   analyzing = false;
-  /** Pending messages that could not be read: how often the model was away or failed on them, and when to try again. */
-  private failed = new Map<string, { since: number; polls: number; faults: number; retryAt: number }>();
+  /** Pending messages the model failed on: how often, and when to try again. */
+  private failed = new Map<string, { faults: number; retryAt: number }>();
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
@@ -149,18 +149,18 @@ export class FamilyService {
     this.store.db.prepare('INSERT INTO analyses(chat_id,created_at,result) VALUES(?,?,?)').run(group.id, now, JSON.stringify(analysis));
     for (const memory of analysis.memories) this.store.remember(`${group.id}:${memory.key}`, memory.value, false, memory.sources, now);
   }
-  async summarize(from: number, to: number, filter?: string) {
-    const key = `${from}:${to}:${filter || ''}`;
+  async summarize(from: number, to: number, filter?: string, after?: number) {
+    const key = `${from}:${to}:${filter || ''}:${after ?? ''}`;
     const existing = this.summaries.get(key);
     if (existing) return existing;
-    const run = this.buildSummary(from, to, filter);
+    const run = this.buildSummary(from, to, filter, after);
     this.summaries.set(key, run);
     try { return await run; } finally { this.summaries.delete(key); }
   }
-  private async buildSummary(from: number, to: number, filter?: string) {
+  private async buildSummary(from: number, to: number, filter?: string, after?: number) {
     if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) throw new ReplyError('Некорректный период.');
     const groups = this.selectGroups(filter);
-    const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1);
+    const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1, after);
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
     const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
     const read: { id: string; note: DigestGroup }[] = [];
@@ -177,7 +177,7 @@ export class FamilyService {
       }
       read.push({ id: group.id, note });
     }
-    const parts = [`Сводка · ${date(from)} — ${date(to)}`];
+    const parts = [`Сводка · ${date(Math.min(from, messages[0]?.timestamp ?? from))} — ${date(to)}`];
     if (!messages.length) parts.push('За этот период в сохранённой истории сообщений нет.');
     else {
       // A group turned off while the others were being read is left out from here on.
@@ -200,7 +200,8 @@ export class FamilyService {
       const stale = pending.filter(m => saidAt(m) < now - this.config.alertMaxAgeHours * 3600000);
       this.store.transaction(() => this.store.markAnalyzed(stale.map(m => m.id)));
       for (const m of stale) this.failed.delete(m.id);
-      if (stale.length === pending.length) this.failing(null);
+      // With nothing left to read, only asking tells whether it is over.
+      if (stale.length === pending.length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, now);
       const failures: unknown[] = [], held = new Set<string>();
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
@@ -248,8 +249,7 @@ export class FamilyService {
             }
           });
           this.failed.delete(message.id);
-          this.store.set('model:readAt', now);
-          this.failing(null);
+          this.modelAnswered();
         } catch (error) {
           // What follows in its chat waits for it, or a correction would be read before what
           // it corrects. A message that lost its race is not a failure worth reporting: its
@@ -257,29 +257,36 @@ export class FamilyService {
           held.add(group.id);
           if (error instanceof StaleMessage) continue;
           failures.push(error);
-          // One the model can never read must not silence its chat, so the wait ends: after three
-          // failures over the message itself, or an hour of polls in which the model was away. A
-          // model that does not answer is not held against the message until it has read another
-          // one since: when it comes back, the chat is still read in order.
-          const away = error instanceof ModelUnavailable, silent = away || (error instanceof Error && error.name === 'TimeoutError');
-          const poll = this.config.alertPollSeconds, since = before?.since ?? now;
-          const polls = (before?.polls ?? 0) + +away, faults = (before?.faults ?? 0) + +!away;
-          const waited = (away ? polls * poll >= 3600 : faults >= 3) && (!silent || this.store.get('model:readAt', 0) > since);
-          // From then on it is tried ever more rarely, up to once an hour: each try is paid for.
-          this.failed.set(message.id, { since, polls, faults, retryAt: waited && !away ? now + Math.min(3600, poll * 2 ** (faults - 3)) * 1000 : 0 });
+          // Nobody is read ahead of it while the model is away, so when it comes back everything
+          // is still read in order.
+          if (await this.modelAway(error, now)) break;
+          // One the model can never read must not silence its chat, so the wait ends after three
+          // failures. From then on it is tried ever more rarely, up to once an hour: each try is
+          // paid for.
+          const faults = (before?.faults ?? 0) + 1, waited = faults >= 3;
+          this.failed.set(message.id, { faults, retryAt: waited ? now + Math.min(3600, this.config.alertPollSeconds * 2 ** (faults - 3)) * 1000 : 0 });
           if (waited) held.delete(group.id);
-          // One message that cannot be read is not an outage, and neither is a bad answer.
-          else if (silent) this.failing(now);
         }
       }
       if (failures.length) throw new AggregateError(failures, 'One or more group analyses failed');
     } finally { this.analyzing = false; }
   }
-  /** Since when no message could be read, for the notice about it. */
-  private failing(at: number | null) {
-    const since = this.store.get<number | null>('model:failingSince', null);
-    if ((at === null) !== (since === null)) this.store.set('model:failingSince', at);
+  /**
+   * Whether a request failed because the model does not answer at all, rather than over what it
+   * was asked: a long message may time out, and a server may fail on one text again and again.
+   * A question nobody can fail on tells them apart, and tells when an outage is over.
+   */
+  async modelAway(error: unknown, now = Date.now()) {
+    const known = this.store.get<number | null>('model:failingSince', null) !== null;
+    if (!known && !(error instanceof ModelUnavailable) && !(error instanceof Error && error.name === 'TimeoutError')) return false;
+    try { await this.model.searchTerms('проверка связи'); } catch {
+      if (!known) this.store.set('model:failingSince', now);
+      return true;
+    }
+    this.modelAnswered();
+    return false;
   }
+  private modelAnswered() { if (this.store.get('model:failingSince', null) !== null) this.store.set('model:failingSince', null); }
   /** What a finding changes about a known event, or nothing when the model plainly said so. */
   private changeIn(finding: Finding) {
     return finding.change?.trim() || (finding.changed.length ? finding.detail : '');

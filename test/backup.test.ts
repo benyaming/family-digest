@@ -53,4 +53,9 @@ test('backup: a missing or invalid source leaves no target', async t => {
   writeFileSync(garbage, 'not a database '.repeat(500));
   await assert.rejects(backupDatabase(garbage, target), /not a database/);
   assert.equal(existsSync(target), false);
+  // Fails only once the copy has been made.
+  const other = join(directory, 'other.sqlite');
+  new DatabaseSync(other).close();
+  await assert.rejects(backupDatabase(other, target), /no such table/);
+  assert.deepEqual(readdirSync(directory).filter(name => name.startsWith('copy.')), []);
 });

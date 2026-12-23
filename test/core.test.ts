@@ -11,7 +11,7 @@ import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
 import { DEFAULT_CONNECTION_CONFIG } from '@whiskeysockets/baileys';
 import { extractText, sqliteAuth, readOnlySocket, WhatsAppWriteBlocked, WhatsApp } from '../src/whatsapp.js';
-import { setup, fixture, now, group, analysis, recognise } from './helpers.js';
+import { setup, fixture, now, group, analysis, recognise, reachable } from './helpers.js';
 
 test('only selected groups are stored; retries are idempotent and imports never become live', () => {
   const { service, store } = setup();
@@ -28,7 +28,7 @@ test('a stuck backlog in one chat cannot starve newer messages in another chat',
   // One chat fails analysis and keeps more than a full window of messages queued.
   service.ingest(Array.from({ length: 400 }, (_, i) => fixture(`stuck${i}`, { timestamp: now - 3600000 + i })));
   service.ingest([fixture('fresh', { chatId: other, timestamp: now - 1000 })]);
-  const pending = store.pending([group, other]);
+  const pending = store.pending([group, other], 300);
   assert.equal(pending.length, 300);
   assert.equal(pending.filter(m => m.chat_id === other).length, 1);
   // The failing chat keeps its backlog; the other chat is still analysed and alerts both parents.
@@ -118,7 +118,7 @@ test('Russian questions retrieve Hebrew originals and retain source metadata', a
 });
 test('live analysis alerts both parents once; backfill, stale messages and duplicate events do not flood', async () => {
   const { service, store } = setup({ analyze: async (messages, context) => recognise(analysis(messages), context) });
-  service.ingest([fixture('live'), fixture('history', { historical: true }), fixture('stale', { timestamp: now - 2 * 86400000 })]);
+  service.ingest([fixture('live'), fixture('history', { historical: true }), fixture('stale', { timestamp: now - 15 * 86400000 })]);
   await service.analyzePending(now); assert.equal(store.stats().pendingDelivery, 2);
   service.ingest([fixture('forward')]); await service.analyzePending(now);
   assert.equal(store.stats().pendingDelivery, 2); assert.equal(store.stats().pendingAnalysis, 0); store.close();
@@ -1047,19 +1047,18 @@ test('what follows a message the model failed on waits for it, but not for ever 
   }
   store.close();
 });
-test('a short outage does not end the wait, and neither does an edit made while the model is reading', async () => {
+test('an outage of the model holds every chat, and neither does an edit made while it is reading let anyone ahead', async () => {
   const read: string[] = []; let edit = false, down = true;
-  const { service, store } = setup({ analyze: async messages => {
+  const { service, store } = setup(reachable(() => down, { analyze: async messages => {
     read.push(messages[0]!.external_id);
-    if (down) throw new ModelUnavailable('down');
     if (edit) { edit = false; editBy(service, 'trip', now - 45000, 'מחר טיול, להביא מים'); }
     return { overview: '', memories: [], findings: [] };
-  } });
-  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 })]);
-  for (let pass = 0; pass < 5; pass++) await assert.rejects(service.analyzePending(now));
-  assert.deepEqual(read.splice(0), Array(5).fill('trip'));
+  } }), twoChildren);
+  service.ingest([fixture('trip', { timestamp: now - 50000 }), fixture('off', { timestamp: now - 40000 }), fixture('other', { chatId: second, timestamp: now - 30000 })]);
+  for (let pass = 0; pass < 500; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
+  assert.deepEqual(read, []);
   down = false; edit = true;
-  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip'], 'the text it read is no longer there');
+  await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'other'], 'the text it read is no longer there');
   await service.analyzePending(now); assert.deepEqual(read.splice(0), ['trip', 'off']);
   store.close();
 });
@@ -1074,20 +1073,20 @@ test('messages of one second are read in the order they arrived, in one chat or 
   assert.deepEqual(store.pending(chats, 3).map(m => m.external_id), ['hello', 'm1', 'm2'], 'one from each chat first');
   store.close();
 });
-test('a message the server always refuses holds its chat for an hour, once another chat has shown that the model is there', async () => {
-  const read: string[] = [];
-  const { service, store } = setup({ analyze: async messages => {
-    read.push(messages[0]!.external_id);
-    if (messages[0]!.external_id === 'bad') throw new ModelUnavailable('HTTP 500');
-    return { overview: '', memories: [], findings: [] };
-  } }, twoChildren);
-  service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
-  const until = async (id: string, minute: number) => { for (; !read.includes(id); minute++) await assert.rejects(service.analyzePending(now + minute * 60000)); return minute; };
-  for (let minute = 0; minute < 200; minute++) await assert.rejects(service.analyzePending(now + minute * 60000));
-  assert.ok(!read.includes('next'), 'it may still be the model');
-  service.ingest([fixture('elsewhere', { chatId: second, timestamp: now })]);
-  assert.equal(await until('next', 200), 202, 'the pass after the one that read the other chat');
-  store.close();
+test('a message a working server always fails on holds its chat for three passes', async () => {
+  for (const error of [new ModelUnavailable('HTTP 500'), new DOMException('timed out', 'TimeoutError'), new Error('HTTP 400')]) {
+    const read: string[] = [];
+    const { service, store } = setup({ analyze: async messages => {
+      read.push(messages[0]!.external_id);
+      if (messages[0]!.external_id === 'bad') throw error;
+      return { overview: '', memories: [], findings: [] };
+    } });
+    service.ingest([fixture('bad', { timestamp: now - 50000 }), fixture('next', { timestamp: now - 40000 })]);
+    for (let pass = 0; pass < 3; pass++) await assert.rejects(service.analyzePending(now + pass * 60000));
+    assert.deepEqual(read, ['bad', 'bad', 'bad', 'next'], error.message);
+    assert.equal(store.get('model:failingSince', null), null, 'and is not an outage');
+    store.close();
+  }
 });
 test('a group turned off takes its words out of what the model is shown, wherever they went', async () => {
   const seen = new Map<string, string>();

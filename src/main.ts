@@ -57,7 +57,9 @@ track(telegram.poll());
 track(work());
 const workerTimer = setInterval(() => track(work()), config.alertPollSeconds * 1000);
 // On a timer of its own: catching up after an outage keeps the worker busy for a long time.
-const outageTimer = setInterval(() => track((async () => watchOutages(service))()), 60000);
+const outageTimer = setInterval(() => {
+  try { watchOutages(service); } catch { log.warn('Outage check failed; retrying in a minute.'); }
+}, 60000);
 const deliveryTimer = setInterval(() => track(telegram.deliver()), 2000);
 async function stop() {
   if (stopping) return;
