@@ -212,7 +212,7 @@ export class FamilyService {
       // With nothing left to read, only asking tells whether an outage is over.
       if (!this.waiting(clock()).length && this.store.get('model:failingSince', null) !== null) await this.modelAway(null, clock());
       const failures = new Map<string, unknown>(), held = new Set<string>(), skipped = new Set<string>();
-      const next = (now: number) => this.waiting(now).find(m => !held.has(m.chat_id) && !skipped.has(m.id) && now >= (this.faults(m)?.retryAt ?? 0));
+      const next = (now: number) => this.waiting(now).find(m => !held.has(m.chat_id) && !skipped.has(`${m.id}:${m.revision}`) && now >= (this.faults(m)?.retryAt ?? 0));
       // One message at a time, in the order they were said across all groups. Each is read
       // against what the one before it has told, so a cancellation finds its notice and an
       // answer its question, however close together they were written. What arrives or is
@@ -279,7 +279,7 @@ export class FamilyService {
           // after three failures. From then on it is tried ever more rarely, up to once an hour:
           // each try is paid for. A model that was away and is there now has only just come
           // back, and is asked again at once.
-          if (waited) skipped.add(message.id);
+          if (waited) skipped.add(`${message.id}:${message.revision}`);
           else if (!(error instanceof ModelUnavailable)) held.add(group.id);
           this.failed.set(message.id, { revision: message.revision, count, retryAt: waited ? clock() + Math.min(3600, this.config.alertPollSeconds * 2 ** (count - 3)) * 1000 : 0 });
         }

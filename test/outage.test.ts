@@ -181,6 +181,21 @@ test('a message that keeps timing out is tried once in a pass, and the rest is r
   assert.equal(read.filter(id => id === 'slow').length, 3); assert.equal(read.length, 143);
   assert.ok(Date.now() - now < 21 * minute); store.close();
 });
+test('a message corrected during its last failure is read again before what was said after it', async () => {
+  const read: string[] = []; let pass = 0;
+  const { service, store } = setup({ analyze: async messages => {
+    read.push(messages[0]!.text);
+    if (messages[0]!.text !== 'bus') return { overview: '', memories: [], findings: [] };
+    if (pass === 2) {
+      store.db.prepare("UPDATE messages SET text='bus corrected',edited_at=?,revision=revision+1 WHERE external_id='bus'").run(now - 2 * minute);
+      service.ingest([fixture('after', { text: 'as usual', timestamp: now - minute })]);
+    }
+    throw new Error('HTTP 400');
+  } });
+  service.ingest([fixture('bus', { text: 'bus', timestamp: now - hour })]);
+  for (; pass < 3; pass++) await service.analyzePending(now + pass * minute).catch(() => {});
+  assert.deepEqual(read, ['bus', 'bus', 'bus', 'bus corrected', 'as usual']); store.close();
+});
 test('what arrives or is corrected while the queue is read takes its place in the order', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => {
