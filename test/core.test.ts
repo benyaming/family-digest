@@ -1108,6 +1108,19 @@ test('a group turned off takes its words out of what the model is shown, whereve
   for (const back of [/Секрет А/, /Дополнение первой группы/]) assert.match(seen.get('e')!, back, 'and is back with the group');
   store.close();
 });
+test('a change told for two children leaves with either group whose words it may repeat', async () => {
+  const shared = 'shared@g.us', seen: string[] = [];
+  const { service, store } = script({ a: () => [{ detail: 'Встреча у школы.' }], b: (_, event) => [{ event, detail: 'Встреча у сада.' }],
+    moved: (_, event) => [{ event, title: 'Новое место', changed: ['place'], change: 'Встреча у парка, а не у школы и не у сада.' }], last: () => [] },
+  { ...twoChildren, groups: [...twoChildren.groups, { id: shared, name: 'Общая', children: ['А', 'Б'] }] });
+  const analyze = service.model.analyze.bind(service.model);
+  service.model.analyze = (messages, context, earlier) => { seen.push(JSON.stringify(knownOf(context))); return analyze(messages, context, earlier); };
+  await read(service, 'a'); await read(service, 'b', { chatId: second }); await read(service, 'moved', { chatId: shared });
+  service.setGroups(service.groups.filter(g => g.id !== group));
+  await read(service, 'last', { chatId: second });
+  assert.match(seen[2]!, /у школы/); assert.doesNotMatch(seen[3]!, /у школы/);
+  store.close();
+});
 test('an old post edited today is read; one left as it was is not', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });

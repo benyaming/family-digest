@@ -11,7 +11,7 @@
  * which is enough to compare what gets repeated and far cheaper than every message.
  * --digest writes the digest for the period instead.
  */
-import { existsSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
@@ -21,12 +21,12 @@ import type { Analysis, Message } from '../src/types.js';
 
 const [historyPath, outPath, fromText, toText, flag] = process.argv.slice(2);
 if (!historyPath || !outPath || !fromText || !toText) throw new Error('Usage: replay.ts HISTORY.sqlite OUT.sqlite FROM TO [--active | --digest]');
-if (existsSync(outPath)) throw new Error(`${outPath} already exists`);
 const from = Date.parse(fromText), to = Date.parse(toText);
 if (!Number.isFinite(from) || !Number.isFinite(to)) throw new Error('FROM and TO must be dates');
 
-// OUT holds the family's messages, like the database of the service.
+// OUT holds the family's messages, like the database of the service: a new file, and only ours.
 process.umask(0o077);
+closeSync(openSync(outPath, 'wx'));
 const history = new DatabaseSync(historyPath, { readOnly: true });
 const store = new Store(outPath);
 const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE } = process.env;

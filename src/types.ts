@@ -54,7 +54,7 @@ export type Digest = z.infer<typeof digestSchema>;
  * were told different things about the same occurrence have an event each. A "report" is a
  * matter parents raised themselves, "answered" once staff has spoken to it. saidAt is when
  * the newest message behind it was written, not when it was read. chats are the groups whose
- * messages are in the text.
+ * messages may be in the text.
  */
 export interface FamilyEvent {
   id: number; occurrence: number; title: string; told: string; children: string[]; chats: string[]; dueAt: number | null; saidAt: number;

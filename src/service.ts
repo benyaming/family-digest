@@ -337,12 +337,14 @@ export class FamilyService {
     const events = (finding.event && this.knownEvents(now).get(finding.event)) || [];
     const untold = audience.filter(child => !events.some(e => !e.children.length || e.children.includes(child)));
     const detail = this.said(finding, finding.detail);
+    // The model read every version before it wrote, so its words may repeat any of them.
+    const chats = [...new Set([...events.flatMap(e => e.chats), group.id])];
     if (events.length) this.store.mentionEvent(events[0]!.occurrence, now);
     if (!events.length || (untold.length && this.clear(finding))) {
       // In its own words, even when another child's parents know: that class may have been
       // asked for less, or for more.
       const children = events.length ? untold : audience;
-      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, chats: [group.id], dueAt,
+      const id = this.store.addEvent({ occurrence: events[0]?.occurrence, title: finding.title, told: detail, children, chats, dueAt,
         basis: finding.basis === 'report' ? 'report' : 'announcement', urgent, saidAt: at }, now);
       for (const recipient of this.recipients) send(recipient, id, `${events.length ? 'Также ' : ''}${names(children)}`, finding.title, [detail], urgent);
     }
@@ -359,7 +361,7 @@ export class FamilyService {
       // this group speaks for go on with an event of their own, and the others keep theirs.
       const children = !audience.length ? event.children : event.children.length ? event.children.filter(child => audience.includes(child)) : audience;
       const others = event.children.filter(child => !children.includes(child));
-      const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children, chats: [...new Set([...event.chats, group.id])],
+      const id = this.store.addEvent({ occurrence: event.occurrence, title: finding.title, told: `${history}\n${line}`.slice(-3000), children, chats,
         dueAt: dueAt ?? event.dueAt,
         // An emergency reopens what was answered: the next answer is awaited, and told.
         basis: answer ? 'answered' : emergency ? 'report' : event.basis,
