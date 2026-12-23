@@ -2,8 +2,9 @@ import makeWASocket, { BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, 
   type AuthenticationState, type SignalDataTypeMap, type WAMessage, type WAMessageKey, type WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import type { Logger } from 'pino';
-import type { Store } from './db.js';
+import { DELETED, UNREAD_PICTURE, UNREAD_VOICE, type Store } from './db.js';
 import { lastHeard } from './outage.js';
+import { attachmentSource } from './attachments.js';
 import type { FamilyService } from './service.js';
 
 // Transactional session storage: credentials and Signal keys survive container restarts.
@@ -106,10 +107,10 @@ export function extractText(content?: proto.IMessage | null): { text: string; ki
   if (!m) return;
   if (m.conversation) return { text: m.conversation, kind: 'text' };
   if (m.extendedTextMessage?.text) return { text: m.extendedTextMessage.text, kind: 'text' };
-  if (m.imageMessage) return { text: m.imageMessage.caption || '[Изображение: содержимое не распознано]', kind: 'image' };
+  if (m.imageMessage) return { text: m.imageMessage.caption || UNREAD_PICTURE, kind: 'image' };
   if (m.videoMessage) return { text: m.videoMessage.caption || '[Видео: содержимое не распознано]', kind: 'video' };
   if (m.documentMessage) return { text: `${m.documentMessage.caption || ''}\n[Документ: ${m.documentMessage.fileName || 'без имени'}; содержимое не прочитано]`.trim(), kind: 'document' };
-  if (m.audioMessage) return { text: '[Голосовое сообщение: расшифровка пока не поддерживается]', kind: 'audio' };
+  if (m.audioMessage) return { text: UNREAD_VOICE, kind: 'audio' };
   const poll = m.pollCreationMessage || m.pollCreationMessageV2 || m.pollCreationMessageV3;
   if (poll) return { text: `[Опрос] ${poll.name}\n${poll.options?.map(o => o.optionName).join('\n') || ''}`, kind: 'poll' };
   return; // Ignore reactions, stickers, receipts and protocol noise.
@@ -330,14 +331,14 @@ export class WhatsApp {
         if (edited) this.edit(chatId, protocol.key.id, edited.text, Math.min(Number(protocol.timestampMs) / 1000 || Infinity, Number(message.messageTimestamp) || Infinity));
         continue;
       }
-      if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, '[Сообщение удалено]', message.messageTimestamp, true); continue; }
+      if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) { this.edit(chatId, protocol.key.id, DELETED, message.messageTimestamp, true); continue; }
       const extracted = extractText(content);
       if (!extracted) continue;
       const timestamp = Number(message.messageTimestamp) * 1000;
       // Not checked against this clock: after a power cut it may run behind the server's.
       if (!Number.isFinite(timestamp) || timestamp <= 0) continue;
       this.service.ingest([{ chatId, externalId, sender: message.pushName || message.key.participant || (message.key.fromMe ? 'Вы' : 'Неизвестный отправитель'), timestamp,
-        ...extracted, historical: historical || timestamp < Date.now() - this.service.config.alertMaxAgeHours * 3600000 }]);
+        ...extracted, attachment: this.service.reads.has(extracted.kind) ? attachmentSource(message.message) : undefined, historical: historical || timestamp < Date.now() - this.service.config.alertMaxAgeHours * 3600000 }]);
       if (!historical) this.backfill(chatId, message.key, timestamp);
     }
   }
@@ -368,15 +369,8 @@ export class WhatsApp {
     // An edit without a usable time of its own is as old as its arrival.
     const sent = Number(seconds) * 1000, at = sent > 0 && Number.isFinite(sent) ? sent : Date.now();
     // The revision bump is what stops an analysis already running against the old text from
-    // completing this row: it claimed a revision that no longer exists. A deletion settles.
-    // Only an edit that changes the text is a new revision. WhatsApp can redeliver the same
-    // edit, and treating a replay as a revision would reopen completed work and let a
-    // reworded re-analysis alert the family about a message that never changed.
-    // An earlier edit redelivered after a later one is a replay too. The sender's clock may run
-    // behind the server's, so an edit is never taken to be older than its message.
-    this.service.store.db.prepare(`UPDATE messages SET text=?,analyzed=?,edited_at=max(?,timestamp),revision=revision+1
-      WHERE chat_id=? AND external_id=? AND text<>? AND (? OR edited_at IS NULL OR edited_at<=max(?,timestamp))`)
-      .run(text, +deleted, at, chatId, externalId, text, +deleted, at);
+    // completing this row: it claimed a revision that no longer exists.
+    this.service.store.edit(chatId, externalId, text, at, deleted);
   }
   async connect() {
     if (this.stopping) return;

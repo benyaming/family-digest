@@ -10,12 +10,18 @@ export interface Message {
   timestamp: number; text: string; kind: string; historical: number; analyzed: number; alerted?: number; revision: number;
   /** When the text was last changed by an edit. */
   edited_at?: number | null;
+  /** How far the reading of its picture or voice is, and when it arrived. Empty without one to read. */
+  attachment?: AttachmentState | null; attachment_at?: number | null;
 }
+/** A wordless one is a photo, or a recording nobody speaks in; a failed one could not be fetched or made out. */
+export type AttachmentState = 'waiting' | 'read' | 'wordless' | 'failed';
 /** When a message came to say what it says now. */
 export const saidAt = (m: Pick<Message, 'timestamp' | 'edited_at'>) => m.edited_at ?? m.timestamp;
 export interface IncomingMessage {
   chatId: string; externalId: string; sender: string; timestamp: number;
   text: string; kind?: string; historical?: boolean;
+  /** What it takes to fetch its picture or voice, when there is one to read. */
+  attachment?: string;
 }
 const sources = z.array(z.string().min(1)).min(1).max(30);
 // The fields that decide whether parents hear about something fail towards telling them: an

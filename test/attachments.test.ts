@@ -1,0 +1,723 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
+import { getMediaKeys, proto } from '@whiskeysockets/baileys';
+import { AttachmentReader, AttachmentRefused, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
+import { loadEnv } from '../src/config.js';
+import { CONTEXT_HOURS, CONTEXT_MESSAGES, DELETED, UNREAD_PICTURE, UNREAD_VOICE } from '../src/db.js';
+import { Scheduler } from '../src/scheduler.js';
+import { ModelUnavailable, type Message } from '../src/types.js';
+import { WhatsApp } from '../src/whatsapp.js';
+import { setup, fixture, now, group, analysis, recognise } from './helpers.js';
+
+const minute = 60000, hour = 60 * minute, day = 24 * hour;
+const PHOTO = '[Фотография без текста]', SILENCE = '[Голосовое сообщение без слов]';
+const words = 'Экскурсия в четверг';
+const told = (caption: string) => [caption, `[Текст на картинке]\n${words}`].filter(Boolean).join('\n');
+const heard = `[Голосовое сообщение, расшифровка может быть неточной]\n${words}`;
+const kinds = [
+  { kind: 'image', unread: UNREAD_PICTURE, wordless: PHOTO, read: told('') },
+  { kind: 'audio', unread: UNREAD_VOICE, wordless: SILENCE, read: heard },
+] as const;
+type Env = ReturnType<typeof setup>;
+
+/** A message with an attachment to read; the source doubles as its name in the fake download. */
+function post({ store }: Env, id: string, extra: Record<string, unknown> = {}, at = now) {
+  store.insert(fixture(id, { kind: 'image', text: UNREAD_PICTURE, attachment: id, ...extra }), at);
+  return String(row(store, id).id);
+}
+const voice = { kind: 'audio', text: UNREAD_VOICE };
+const row = (store: Env['store'], externalId: string) => store.db.prepare('SELECT * FROM messages WHERE external_id=?').get(externalId)!;
+const attachment = (store: Env['store'], externalId: string) =>
+  store.db.prepare('SELECT a.* FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.external_id=?').get(externalId);
+
+function png(width: number, height: number) {
+  const b = Buffer.alloc(24);
+  b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(13, 8); b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(width, 16); b.writeUInt32BE(height, 20);
+  return b;
+}
+/** A 440 Hz tone of 0.3 seconds, OGG/Opus. */
+const tone = Buffer.from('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', 'base64');
+
+test('what an attachment says joins what the sender wrote', () => {
+  for (const [kind, caption, state, text, expected, analyzed, rewordings] of [
+    ['image', 'На четверг', 'read', words, told('На четверг'), 0, 1],
+    ['image', UNREAD_PICTURE, 'read', words, told(''), 0, 1],
+    ['image', UNREAD_PICTURE, 'wordless', '', PHOTO, 1, 1],
+    ['image', 'Наш сад', 'wordless', '', 'Наш сад', 0, 0],
+    ['image', UNREAD_PICTURE, 'failed', '', UNREAD_PICTURE, 0, 0],
+    ['audio', UNREAD_VOICE, 'read', words, heard, 0, 1],
+    ['audio', UNREAD_VOICE, 'wordless', '', SILENCE, 1, 1],
+    ['audio', UNREAD_VOICE, 'failed', '', UNREAD_VOICE, 0, 0],
+  ] as const) {
+    const env = setup(), id = post(env, 'a', { kind, text: caption });
+    assert.equal(env.store.finishAttachment(id, state, text, now + minute), true);
+    const message = row(env.store, 'a'), name = `${kind} ${state} ${caption}`;
+    assert.deepEqual([message.text, message.analyzed, message.revision, message.edited_at], [expected, analyzed, 1 + rewordings, null], name);
+    assert.equal(attachment(env.store, 'a')!.source, null, name);
+    assert.equal(env.store.finishAttachment(id, 'read', 'ещё раз'), false, 'finished once');
+    env.store.close();
+  }
+});
+test('a caption edited before or after the reading keeps the words of the picture', () => {
+  for (const before of [true, false]) {
+    const env = setup(), id = post(env, 'a', { text: 'Старая подпись' });
+    const edit = () => env.store.edit(group, 'a', 'Новая подпись', now);
+    if (before) edit();
+    env.store.finishAttachment(id, 'read', words, now + minute);
+    if (!before) edit();
+    assert.equal(row(env.store, 'a').text, told('Новая подпись'), `${before}`);
+    const { revision } = row(env.store, 'a');
+    edit();
+    assert.equal(row(env.store, 'a').revision, revision, 'the same edit delivered again');
+    env.store.close();
+  }
+});
+test('a deleted message loses its attachment, whether it was read or not', () => {
+  for (const { kind, unread } of kinds) for (const before of [true, false]) {
+    const env = setup(), id = post(env, 'a', { kind, text: unread });
+    if (!before) env.store.finishAttachment(id, 'read', words, now);
+    env.store.edit(group, 'a', DELETED, now + minute, true);
+    assert.equal(attachment(env.store, 'a'), undefined);
+    if (before) assert.equal(env.store.finishAttachment(id, 'read', words, now + 2 * minute), false);
+    assert.equal(row(env.store, 'a').text, DELETED);
+    env.store.close();
+  }
+});
+test('history gets nothing to read', () => {
+  for (const extra of [{}, voice]) {
+    const env = setup();
+    post(env, 'a', { ...extra, historical: true });
+    assert.equal(attachment(env.store, 'a'), undefined); env.store.close();
+  }
+});
+test('search finds the words of an attachment and no longer the placeholder', () => {
+  for (const [extra, term] of [[{}, 'распознано'], [voice, 'расшифровано']] as const) {
+    const env = setup(), id = post(env, 'a', extra);
+    assert.equal(env.store.search(term, [group]).length, 1);
+    env.store.finishAttachment(id, 'read', words, now);
+    assert.equal(env.store.search('четверг', [group]).length, 1);
+    assert.equal(env.store.search(term, [group]).length, 0);
+    env.store.close();
+  }
+});
+
+const other = 'club@g.us';
+function watching(reads: string[] = ['image', 'audio']) {
+  const read: string[] = [], calls: { text: string; earlier: string[] }[] = [];
+  const env = setup({ analyze: async (messages, _context, earlier = []) => {
+    read.push(...messages.map(m => m.text));
+    calls.push({ text: messages[0]!.text, earlier: earlier.map(m => m.text) });
+    return { overview: '', memories: [], findings: [] };
+  } }, { groups: [{ id: group, name: 'Класс' }, { id: other, name: 'Кружок' }] });
+  env.service.reads = new Set(reads);
+  return { ...env, read, calls };
+}
+test('a chat waits five minutes for an attachment, the others do not', async () => {
+  for (const { kind, unread, read } of kinds) {
+    const env = watching(), id = post(env, 'a', { kind, text: unread });
+    env.service.ingest([fixture('later', { timestamp: now - 30000, text: 'после вложения' }), fixture('club', { chatId: other, timestamp: now - 20000, text: 'другой чат' })]);
+    await env.service.analyzePending(now);
+    assert.deepEqual(env.read, ['другой чат']);
+    await env.service.analyzePending(now + 5 * minute - 1);
+    assert.deepEqual(env.read, ['другой чат']);
+    await env.service.analyzePending(now + 5 * minute);
+    assert.deepEqual(env.read, ['другой чат', unread, 'после вложения']);
+    env.store.finishAttachment(id, 'read', words, now + 6 * minute);
+    await env.service.analyzePending(now + 7 * minute);
+    assert.deepEqual(env.read.slice(3), [read, 'после вложения']);
+    env.store.close();
+  }
+});
+test('which kinds are waited for', async () => {
+  for (const [name, reads, attempts, waits] of [
+    ['nothing is read', [], 0, false],
+    ['only the other kind is read', ['audio'], 0, false],
+    ['tried already, and the time is not up', ['image'], 1, true],
+  ] as const) {
+    const env = watching([...reads]), id = post(env, 'a');
+    for (let i = 0; i < attempts; i++) env.store.retryAttachment(id, now);
+    await env.service.analyzePending(now + minute);
+    assert.equal(env.read.length, waits ? 0 : 1, name);
+    env.store.close();
+  }
+});
+test('the wait is five minutes even while other attachments are being read', async () => {
+  const env = watching();
+  post(env, 'a');
+  const club = post(env, 'club', { chatId: other, ...voice });
+  env.service.ingest([fixture('later', { timestamp: now - 30000, text: 'после картинки' })]);
+  env.store.finishAttachment(club, 'read', words, now + 5 * minute - 30000);
+  await env.service.analyzePending(now + 5 * minute - 1);
+  assert.deepEqual(env.read, [heard]);
+  await env.service.analyzePending(now + 5 * minute);
+  assert.deepEqual(env.read, [heard, UNREAD_PICTURE, 'после картинки']);
+  env.store.close();
+});
+test('a wordless attachment costs no model call', async () => {
+  for (const extra of [{}, voice]) {
+    const env = watching(), id = post(env, 'a', extra);
+    env.store.finishAttachment(id, 'wordless', '', now);
+    await env.service.analyzePending(now + minute);
+    assert.deepEqual(env.read, []); env.store.close();
+  }
+});
+
+test('what followed an attachment is read again once the attachment has been', async () => {
+  for (const { kind, unread, read } of kinds) {
+    const env = watching(), id = post(env, 'a', { kind, text: unread, timestamp: now - 2 * minute });
+    env.service.ingest([fixture('off', { timestamp: now - minute, text: 'Отменяется' })]);
+    await env.service.analyzePending(now + 5 * minute);
+    assert.deepEqual(env.calls.map(c => c.text), [unread, 'Отменяется']);
+    assert.deepEqual(env.calls[1]!.earlier, [unread]);
+    env.store.finishAttachment(id, 'read', words, now + 6 * minute);
+    await env.service.analyzePending(now + 7 * minute);
+    assert.deepEqual(env.calls.slice(2), [{ text: read, earlier: [] }, { text: 'Отменяется', earlier: [read] }]);
+    env.store.close();
+  }
+});
+/** Marks all that is stored as analysed, and tells which of them a reading of 'a' reopens. */
+function reopened(env: Env, id: string, state: 'read' | 'wordless' | 'failed' = 'read') {
+  env.store.db.prepare('UPDATE messages SET analyzed=1').run();
+  const before = env.store.db.prepare('SELECT external_id,revision FROM messages WHERE external_id<>?').all('a');
+  env.store.finishAttachment(id, state, state === 'read' ? words : '', now + minute);
+  return before.filter(m => {
+    const after = row(env.store, String(m.external_id));
+    assert.equal(after.revision, Number(m.revision) + (after.analyzed ? 0 : 1));
+    return !after.analyzed;
+  }).map(m => m.external_id);
+}
+const saidOfA = now - day;
+test('only so many messages after an attachment are read again', () => {
+  const env = setup(), id = post(env, 'a', { timestamp: saidOfA });
+  const names = Array.from({ length: CONTEXT_MESSAGES + 1 }, (_, i) => `m${i}`);
+  env.service.ingest(names.map((name, i) => fixture(name, { timestamp: saidOfA + (i + 1) * 1000 })));
+  assert.deepEqual(reopened(env, id).sort(), names.slice(0, CONTEXT_MESSAGES).sort());
+  env.store.close();
+});
+test('which messages are read again', () => {
+  const context = CONTEXT_HOURS * hour;
+  for (const [name, extra, after, expected, prepare] of [
+    ['right after', {}, 1000, true],
+    ['exactly so many hours later', {}, context, true],
+    ['one millisecond more', {}, context + 1, false],
+    ['before it', {}, -1, false],
+    ['another chat', { chatId: other }, 1000, false],
+    ['history', { historical: true }, 1000, false],
+    ['deleted', {}, 1000, false, (env: Env) => env.store.edit(group, 'x', DELETED, now, true)],
+    ['wordless photo', { kind: 'image', text: UNREAD_PICTURE, attachment: 'x' }, 1000, false, (env: Env) => env.store.finishAttachment(String(row(env.store, 'x').id), 'wordless', '', now)],
+    ['wordless recording', { ...voice, attachment: 'x' }, 1000, false, (env: Env) => env.store.finishAttachment(String(row(env.store, 'x').id), 'wordless', '', now)],
+  ] as const) {
+    const env = setup(), id = post(env, 'a', { timestamp: saidOfA });
+    env.store.insert(fixture('x', { ...extra, timestamp: saidOfA + after }), now);
+    prepare?.(env);
+    assert.deepEqual(reopened(env, id), expected ? ['x'] : [], name);
+    env.store.close();
+  }
+});
+test('a message not analysed yet is left as it is', () => {
+  const env = setup(), id = post(env, 'a', { timestamp: saidOfA });
+  env.service.ingest([fixture('x', { timestamp: saidOfA + 1000 })]);
+  env.store.finishAttachment(id, 'read', words, now);
+  assert.deepEqual([row(env.store, 'x').analyzed, row(env.store, 'x').revision], [0, 1]);
+  env.store.close();
+});
+test('an attachment with no words, or given up on, reopens nothing', () => {
+  for (const state of ['wordless', 'failed'] as const) {
+    const env = setup(), id = post(env, 'a', { timestamp: saidOfA });
+    env.service.ingest([fixture('x', { timestamp: saidOfA + 1000 })]);
+    assert.deepEqual(reopened(env, id, state), [], state);
+    env.store.close();
+  }
+});
+
+test('an attachment read after a digest is in the next one, once', async () => {
+  for (const { kind, unread } of kinds) {
+    const batches: string[][] = [];
+    const env = setup({ analyze: async (messages: Message[]) => { batches.push(messages.map(m => m.external_id)); return analysis(messages); } });
+    const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z');
+    await scheduler.tick(due - minute);
+    const early = post(env, 'early', { kind, text: unread, timestamp: due - 2 * hour }, due - 2 * hour);
+    const late = post(env, 'late', { kind, text: unread, timestamp: due - hour }, due - hour);
+    env.store.finishAttachment(early, 'read', words, due - 30 * minute);
+    await scheduler.tick(due);
+    env.store.finishAttachment(late, 'read', words, due + hour);
+    await scheduler.tick(due + day);
+    env.service.ingest([fixture('next', { timestamp: due + day + hour })]);
+    await scheduler.tick(due + 2 * day);
+    assert.deepEqual(batches, [['early', 'late'], ['late'], ['next']]);
+    env.store.close();
+  }
+});
+test('what was said under an attachment read late is in the digest with it', async () => {
+  const batches: string[][] = [];
+  const env = setup({ analyze: async (messages: Message[]) => { batches.push(messages.map(m => m.external_id)); return analysis(messages); } },
+    { groups: [{ id: group, name: 'Класс' }, { id: other, name: 'Кружок' }] });
+  const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z'), said = due - 7 * hour;
+  await scheduler.tick(due - 8 * hour);
+  const late = post(env, 'late', { timestamp: said }, said);
+  env.service.ingest([['before', -1], ['cancelled', 1], ['last', CONTEXT_HOURS * hour], ['after', CONTEXT_HOURS * hour + 1]].map(([id, after]) =>
+    fixture(String(id), { timestamp: said + Number(after) })));
+  env.service.ingest([fixture('elsewhere', { chatId: other, timestamp: said + 1 }), fixture('history', { timestamp: said + 2, historical: true })]);
+  await scheduler.tick(due);
+  batches.length = 0;
+  env.store.finishAttachment(late, 'read', words, due + hour);
+  await scheduler.tick(due + day);
+  await scheduler.tick(due + 2 * day);
+  assert.deepEqual(batches, [['late', 'cancelled', 'last']]); env.store.close();
+});
+test('an attachment read while one digest is written is in the other, and in the next of the first', async () => {
+  const batches: string[] = [];
+  let late = '';
+  const env = setup({ analyze: async (messages: Message[]) => {
+    batches.push(messages.map(m => `${m.external_id}:${m.attachment}`).join());
+    if (batches.length === 1) env.store.finishAttachment(late, 'read', words, due);
+    return analysis(messages);
+  } }, { digests: [{ name: 'first', cron: '0 20 * * *' }, { name: 'second', cron: '0 20 * * *' }] });
+  const scheduler = new Scheduler(env.service), due = Date.parse('2026-09-07T17:00:00Z');
+  await scheduler.tick(due - minute);
+  late = post(env, 'late', { timestamp: due - hour }, due - hour);
+  await scheduler.tick(due);
+  assert.deepEqual(batches, ['late:waiting', 'late:read']);
+  await scheduler.tick(due + day);
+  assert.deepEqual(batches.slice(2), ['late:read']);
+  await scheduler.tick(due + 2 * day);
+  assert.equal(batches.length, 3);
+  env.store.close();
+});
+test('each reading is later than the one before, whatever the clock does', () => {
+  const env = setup(), seen: number[] = [];
+  for (const [name, at] of [['a', now], ['b', now], ['c', now - hour]] as const) {
+    env.store.finishAttachment(post(env, name), 'read', words, at);
+    seen.push(env.store.lastRead());
+  }
+  assert.ok(seen[0]! < seen[1]! && seen[1]! < seen[2]!, seen.join());
+  env.store.close();
+});
+test('a digest counts only the attachments that stayed unread', async () => {
+  const env = setup();
+  for (const { kind, unread } of kinds) for (const state of ['read', 'wordless', 'failed', null] as const) {
+    const id = post(env, `${kind} ${state}`, { kind, text: unread });
+    if (state) env.store.finishAttachment(id, state, state === 'read' ? words : '', now);
+  }
+  env.service.ingest([fixture('video', { kind: 'video', text: 'ролик' })]);
+  assert.match((await env.service.summarize(now - day, now)).text, /Вложений не прочитано: 5/);
+  env.store.close();
+});
+test('only an alert from a voice message says that it may be misheard', async () => {
+  const line = 'Из голосового сообщения: время и имена могли расслышаться неверно.';
+  for (const [kind, expected] of [['audio', true], ['image', false], ['text', false]] as const) {
+    const env = setup();
+    if (kind === 'text') env.service.ingest([fixture('a')]);
+    else env.store.finishAttachment(post(env, 'a', { kind, text: kind === 'audio' ? UNREAD_VOICE : UNREAD_PICTURE }), 'read', words, now);
+    await env.service.analyzePending(now);
+    const sent = env.store.db.prepare('SELECT text FROM outbox').all().map(r => String(r.text));
+    assert.equal(sent.length, 2, kind);
+    assert.ok(sent.every(text => text.includes(line) === expected), kind);
+    env.store.close();
+  }
+});
+
+test('a voice notice replaced by a text before it was sent keeps its warning with its words', async () => {
+  const line = 'Из голосового сообщения: время и имена могли расслышаться неверно.';
+  const env = setup({ analyze: async (messages, context) => {
+    const result = recognise(analysis(messages), context), change = 'Сбор у других ворот.';
+    if (messages[0]!.kind === 'text') Object.assign(result.findings[0]!, { changed: ['place'], change });
+    return result;
+  } });
+  env.store.finishAttachment(post(env, 'a', { kind: 'audio', text: UNREAD_VOICE }), 'read', words, now);
+  env.service.ingest([fixture('b', { timestamp: now - 1000, text: 'ворота другие' })]);
+  await env.service.analyzePending(now);
+  const sent = env.store.db.prepare('SELECT text FROM outbox').all().map(r => String(r.text));
+  assert.equal(sent.length, 2);
+  for (const text of sent) assert.match(text, new RegExp(`Сбор у других ворот\\.\nРаньше: .*Взять воду.*\n${line}$`));
+  env.store.close();
+});
+
+/** A reader whose clock, downloads and answers the test sets. */
+function reading(env = setup(), answer: (source: string) => string | Promise<string> = () => words,
+  fetched: (source: string) => Buffer | Promise<Buffer> = () => Buffer.from('file'), kind: 'image' | 'audio' = 'image') {
+  const clock = { at: now }, asked: string[] = [], downloads: string[] = [];
+  let current = '';
+  const reader = new AttachmentReader(env.service, kind, { read: async () => { asked.push(current); return answer(current); } },
+    async source => { current = source; downloads.push(source); return fetched(source); });
+  const tick = (at = clock.at) => { clock.at = at; return reader.tick(() => clock.at); };
+  return { ...env, reader, tick, clock, asked, downloads };
+}
+const state = (env: Env, id: string) => attachment(env.store, id)!.state;
+const fail = (error: unknown) => () => { throw error; };
+
+test('attachments are read oldest first and their words stored', async () => {
+  for (const { kind, unread, read } of kinds) {
+    const env = reading(setup(), undefined, undefined, kind), extra = { kind, text: unread };
+    post(env, 'second', extra, now - minute); post(env, 'first', extra, now - 2 * minute); post(env, 'third', extra);
+    await env.tick();
+    assert.deepEqual(env.asked, ['first', 'second', 'third']);
+    assert.equal(row(env.store, 'first').text, read); env.store.close();
+  }
+});
+test('a reader takes only its own kind', async () => {
+  for (const [kind, expected] of [['image', 'picture'], ['audio', 'recording']] as const) {
+    const env = reading(setup(), undefined, undefined, kind);
+    post(env, 'picture'); post(env, 'recording', voice);
+    await env.tick();
+    assert.deepEqual(env.downloads, [expected]);
+    env.store.close();
+  }
+});
+test('each answer ends the reading', async () => {
+  for (const { kind, unread, wordless, read } of kinds) {
+    for (const [name, answer, expected, text] of [
+      ['words', () => words, 'read', read],
+      ['no words', () => '', 'wordless', wordless],
+      ['cannot be read', fail(new AttachmentRefused('unreadable')), 'failed', unread],
+    ] as const) {
+      const env = reading(setup(), answer, undefined, kind);
+      post(env, 'a', { kind, text: unread }); await env.tick();
+      assert.deepEqual([state(env, 'a'), row(env.store, 'a').text], [expected, text], `${kind} ${name}`);
+      env.store.close();
+    }
+  }
+});
+test('a model that is away pauses all reading, ever longer up to five minutes, and is asked about each in turn', async () => {
+  const env = reading(setup(), fail(new ModelUnavailable('down')));
+  post(env, 'a'); post(env, 'b');
+  await env.tick();
+  for (const [i, pause] of [1, 2, 4, 5, 5].entries()) {
+    const { at } = env.clock;
+    await env.tick(at + pause * minute - 1);
+    assert.equal(env.asked.length, i + 1, `not before ${pause} minutes`);
+    await env.tick(at + pause * minute);
+    assert.equal(env.asked.length, i + 2, `after ${pause} minutes`);
+  }
+  assert.deepEqual(env.asked, ['a', 'b', 'a', 'b', 'a', 'b']);
+  assert.deepEqual([state(env, 'a'), state(env, 'b')], ['waiting', 'waiting']); env.store.close();
+});
+test('a model that is back after a long outage is asked again within a quarter of an hour', async () => {
+  let away = true;
+  const env = reading(setup(), () => { if (away) throw new ModelUnavailable('down'); return words; });
+  post(env, 'a');
+  for (let i = 0; i < 300; i++) await env.tick(now + i * minute);
+  away = false;
+  for (let i = 0; i < 15; i++) await env.tick(env.clock.at + minute);
+  assert.equal(state(env, 'a'), 'read'); env.store.close();
+});
+test('an attachment that always brings the model down does not hold the others back', async () => {
+  const env = reading(setup(), source => { if (source === 'a') throw new ModelUnavailable('down'); return words; });
+  post(env, 'a', {}, now - 2 * minute); post(env, 'b', {}, now - minute); post(env, 'c');
+  for (let i = 0; i <= 3; i++) await env.tick(now + i * minute);
+  assert.deepEqual(['a', 'b', 'c'].map(id => state(env, id)), ['waiting', 'read', 'read']);
+  env.store.close();
+});
+test('a bad answer is tried three times, a late one eight', async () => {
+  for (const [error, tries] of [[new Error('bad'), 3], [Object.assign(new Error('late'), { name: 'TimeoutError' }), 8]] as const) {
+    const env = reading(setup(), fail(error));
+    post(env, 'a');
+    for (let i = 0; i < tries; i++) {
+      assert.equal(state(env, 'a'), 'waiting', `${error.name} ${i}`);
+      await env.tick(now + i * 2 * hour);
+    }
+    assert.equal(env.asked.length, tries);
+    assert.equal(state(env, 'a'), 'failed');
+    env.store.close();
+  }
+});
+test('a download that fails on the network is retried without limit and holds nothing back', async () => {
+  const env = reading(setup(), undefined, source => { if (source === 'a') throw new TypeError('fetch failed'); return Buffer.from('file'); });
+  post(env, 'a', {}, now - minute); post(env, 'b');
+  await env.tick();
+  assert.equal(state(env, 'b'), 'read');
+  for (let i = 1; i <= 20; i++) await env.tick(now + i * 2 * hour);
+  assert.equal(attachment(env.store, 'a')!.attempts, 21);
+  assert.equal(state(env, 'a'), 'waiting'); env.store.close();
+});
+test('trouble with the network does not use up the tries of the model', async () => {
+  let down = true;
+  const env = reading(setup(), fail(new Error('bad')), () => { if (down) throw new TypeError('fetch failed'); return Buffer.from('file'); });
+  post(env, 'a');
+  for (let i = 0; i < 5; i++) await env.tick(now + i * 2 * hour);
+  down = false;
+  for (const expected of ['waiting', 'waiting', 'failed']) { await env.tick(env.clock.at + 2 * hour); assert.equal(state(env, 'a'), expected); }
+  env.store.close();
+});
+test('an attachment that can never be had fails at once', async () => {
+  for (const [name, fetched] of [
+    ...[400, 403, 404, 410].map(statusCode => [`HTTP ${statusCode}`, fail({ output: { statusCode } })] as const),
+    ['refused', fail(new AttachmentRefused('too large'))] as const,
+  ]) {
+    const env = reading(setup(), undefined, fetched);
+    post(env, 'a'); await env.tick();
+    assert.equal(state(env, 'a'), 'failed', name);
+    assert.deepEqual(env.asked, [], name);
+    env.store.close();
+  }
+});
+test('a message deleted, or its group turned off, during the download is never shown to the model', async () => {
+  for (const [name, change] of [
+    ['deleted', (env: Env) => env.store.edit(group, 'a', DELETED, now, true)],
+    ['turned off', (env: Env) => env.service.setGroups([])],
+  ] as const) {
+    for (const { kind, unread } of kinds) {
+      const base = setup();
+      const env = reading(base, undefined, () => { change(base); return Buffer.from('file'); }, kind);
+      post(env, 'a', { kind, text: unread }); await env.tick();
+      assert.deepEqual(env.downloads, ['a'], name);
+      assert.deepEqual(env.asked, [], name);
+      env.store.close();
+    }
+  }
+});
+test('a group turned off while its attachment is read keeps it waiting', async () => {
+  const base = setup();
+  const env = reading(base, () => { base.service.setGroups([]); return words; });
+  post(env, 'a'); await env.tick();
+  assert.equal(state(env, 'a'), 'waiting');
+  assert.equal(row(env.store, 'a').text, UNREAD_PICTURE);
+  assert.equal(env.asked.length, 1); env.store.close();
+});
+test('two ticks at once do not read twice, and a stopped reader reads no further', async () => {
+  let release!: (text: string) => void;
+  const env = reading(setup(), () => new Promise<string>(resolve => { release = resolve; }));
+  post(env, 'a', {}, now - minute); post(env, 'b');
+  const first = env.tick();
+  await env.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(env.downloads, ['a']);
+  env.reader.stop();
+  release('');
+  await first;
+  assert.deepEqual(env.asked, ['a']);
+  assert.equal(state(env, 'b'), 'waiting'); env.store.close();
+});
+test('an attachment waiting too long is given up and its source forgotten', () => {
+  const env = setup();
+  post(env, 'a'); post(env, 'b', voice);
+  env.store.expireAttachments(now);
+  assert.equal(state(env, 'a'), 'waiting');
+  env.store.expireAttachments(now + 1);
+  for (const id of ['a', 'b']) assert.deepEqual([state(env, id), attachment(env.store, id)!.source], ['failed', null]);
+  env.store.close();
+});
+test('the stats count the attachments still waiting', () => {
+  const env = setup(), id = post(env, 'a');
+  post(env, 'b', voice);
+  assert.equal(env.store.stats().pendingAttachments, 2);
+  env.store.finishAttachment(id, 'failed');
+  assert.equal(env.store.stats().pendingAttachments, 1);
+  env.store.close();
+});
+
+/** Segments of a JPEG: a marker, then its length and body. */
+const segment = (marker: number, body: number[]) => [0xff, marker, 0, body.length + 2, ...body];
+const frame = (marker: number, width: number, height: number) => segment(marker, [8, height >> 8, height & 255, width >> 8, width & 255, 1, 1, 0x11, 0]);
+const jpeg = (...parts: number[][]) => Buffer.from([0xff, 0xd8, ...parts.flat()]);
+
+test('a picture is judged by its bytes and its size', () => {
+  for (const [name, bytes, expected] of [
+    ['PNG', png(640, 480), 'image/png'],
+    ['baseline JPEG', jpeg(segment(0xe0, [1, 2]), frame(0xc0, 640, 480)), 'image/jpeg'],
+    ['progressive JPEG', jpeg(frame(0xc2, 640, 480)), 'image/jpeg'],
+    // Read as a frame header, the table would claim a picture far too large.
+    ['table before the frame', jpeg(segment(0xc4, [255, 255, 255, 255, 255, 255, 255, 255, 255]), frame(0xc0, 640, 480)), 'image/jpeg'],
+    ['fill bytes', jpeg([0xff, 0xff], frame(0xc0, 640, 480)), 'image/jpeg'],
+    ['PNG at the limit', png(10000, 5000), 'image/png'],
+    ['PNG over it', png(10000, 5001), undefined],
+    ['JPEG at the limit', jpeg(frame(0xc0, 10000, 5000)), 'image/jpeg'],
+    ['JPEG over it', jpeg(frame(0xc0, 10000, 5001)), undefined],
+    ['no width', png(0, 10), undefined],
+    ['cut PNG', png(10, 10).subarray(0, 20), undefined],
+    ['cut JPEG', jpeg(frame(0xc0, 10, 10)).subarray(0, 8), undefined],
+    ['segment longer than the file', jpeg([0xff, 0xe0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]), undefined],
+    ['segments of no length', jpeg(Array.from({ length: 40 }, (_, i) => i % 4 === 0 ? 0xff : i % 4 === 1 ? 0xe0 : 0)), undefined],
+    ['nothing', Buffer.alloc(0), undefined],
+  ] as const) assert.equal(pictureType(bytes), expected, name);
+  for (let i = 0; i < 500; i++) {
+    const noise = randomBytes(i % 64);
+    assert.equal(pictureType(noise), undefined);
+    assert.doesNotThrow(() => pictureType(Buffer.concat([Buffer.from([0xff, 0xd8]), noise])));
+  }
+});
+
+/** Checks the header against the data, and returns the samples. */
+function samplesOf(wav: Uint8Array) {
+  const b = Buffer.from(wav);
+  assert.deepEqual([b.toString('latin1', 0, 4), b.toString('latin1', 8, 16), b.toString('latin1', 36, 40)], ['RIFF', 'WAVEfmt ', 'data']);
+  assert.deepEqual([b.readUInt32LE(16), b.readUInt16LE(20), b.readUInt16LE(22), b.readUInt32LE(24), b.readUInt32LE(28), b.readUInt16LE(32), b.readUInt16LE(34)],
+    [16, 1, 1, 16000, 32000, 2, 16]);
+  assert.deepEqual([b.readUInt32LE(4), b.readUInt32LE(40)], [b.length - 8, b.length - 44]);
+  return Array.from({ length: (b.length - 44) / 2 }, (_, i) => b.readInt16LE(44 + i * 2));
+}
+test('a voice message is unpacked into a sound file', async () => {
+  const samples = samplesOf(await unpackVoice(tone));
+  assert.ok(Math.abs(samples.length / 16000 - 0.3) < 0.05, `${samples.length} samples`);
+  assert.ok(samples.some(s => Math.abs(s) > 1000), 'not silent');
+  await assert.rejects(unpackVoice(tone, 0.1), AttachmentRefused);
+});
+test('a damaged voice message is refused or gives a sound file, and never hangs', { timeout: 30000 }, async () => {
+  for (const [name, bytes] of [
+    ['empty', Buffer.alloc(0)],
+    ['not OGG', Buffer.from('ID3, which is not sent by WhatsApp')],
+    ['header alone', Buffer.from('OggS')],
+    ...[1, 100, 70000].map(size => [`noise of ${size}`, Buffer.concat([Buffer.from('OggS'), randomBytes(size)])] as const),
+    ...[30, 100, Math.floor(tone.length / 2), tone.length - 1].map(size => [`cut at ${size}`, tone.subarray(0, size)] as const),
+  ] as const) {
+    try { samplesOf(await unpackVoice(bytes)); }
+    catch (e) { assert.ok(e instanceof AttachmentRefused, `${name}: ${e}`); }
+  }
+  for (const bytes of [Buffer.alloc(0), Buffer.from('not OGG')]) await assert.rejects(unpackVoice(bytes), AttachmentRefused);
+});
+
+const mediaKey = Buffer.alloc(32, 7);
+test('only a path and a key are kept of an attachment', () => {
+  const media = { directPath: '/v/abc', mediaKey, url: 'https://example.org/elsewhere' };
+  for (const message of [
+    { imageMessage: media }, { audioMessage: media }, { ephemeralMessage: { message: { imageMessage: media } } }, { ephemeralMessage: { message: { audioMessage: media } } },
+  ] as proto.IMessage[]) assert.deepEqual(JSON.parse(attachmentSource(message)!), { path: '/v/abc', key: mediaKey.toString('base64') });
+  for (const bad of [
+    { mediaKey }, { directPath: '@example.org/x', mediaKey }, { directPath: 'https://example.org/x', mediaKey }, { directPath: '//example.org/x', mediaKey },
+    { directPath: `/${'a'.repeat(2000)}`, mediaKey }, { directPath: '/v', mediaKey: Buffer.alloc(31) }, { directPath: '/v' },
+  ]) for (const message of [{ imageMessage: bad }, { audioMessage: bad }]) assert.equal(attachmentSource(message), undefined, JSON.stringify(bad).slice(0, 60));
+  for (const message of [{ videoMessage: media }, { documentMessage: media }, {}, null]) assert.equal(attachmentSource(message as proto.IMessage), undefined);
+});
+test('what was sent to be seen or heard once is not kept', () => {
+  const media = { directPath: '/v/abc', mediaKey };
+  for (const key of ['imageMessage', 'audioMessage'] as const) {
+    const once: [string, proto.IMessage][] = [['flag on the media', { [key]: { ...media, viewOnce: true } }],
+      ...(['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'] as const).map(wrapper => [wrapper, { [wrapper]: { message: { [key]: media } } }] as [string, proto.IMessage])];
+    for (const [name, message] of once) {
+      assert.equal(attachmentSource(message), undefined, `${key} ${name}`);
+      assert.equal(attachmentSource({ ephemeralMessage: { message } }), undefined, `${key} ephemeral ${name}`);
+    }
+  }
+});
+/** A file as WhatsApp keeps it: encrypted, with the start of its MAC after it. */
+async function encrypted(plain: Buffer, kind: 'image' | 'audio') {
+  const { cipherKey, iv, macKey } = await getMediaKeys(mediaKey, kind);
+  const cipher = createCipheriv('aes-256-cbc', cipherKey, iv);
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([body, createHmac('sha256', macKey!).update(iv).update(body).digest().subarray(0, 10)]);
+}
+test('a download asks only the host of WhatsApp and refuses what is too large', async () => {
+  const original = globalThis.fetch, asked: string[] = [];
+  const source = attachmentSource({ imageMessage: { directPath: '/v/abc?x=1', mediaKey, url: 'https://example.org/elsewhere' } })!;
+  try {
+    for (const { kind } of kinds) for (const size of [100, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES + 1]) {
+      const plain = Buffer.alloc(size, 1), body = await encrypted(plain, kind);
+      globalThis.fetch = (async (url: unknown) => { asked.push(String(url)); return new Response(body); }) as typeof fetch;
+      if (size > MAX_ATTACHMENT_BYTES) await assert.rejects(downloadAttachment(source, kind), AttachmentRefused);
+      else assert.ok((await downloadAttachment(source, kind)).equals(plain), `${kind} ${size}`);
+    }
+  } finally { globalThis.fetch = original; }
+  assert.deepEqual(asked, Array(6).fill('https://mmg.whatsapp.net/v/abc?x=1'));
+});
+
+type Respond = () => Response | Promise<Response>;
+function recording(respond: Respond) {
+  const sent: { url: string; init: RequestInit }[] = [];
+  const request = (async (url: unknown, init: RequestInit) => { sent.push({ url: String(url), init }); return respond(); }) as typeof fetch;
+  return { request, sent };
+}
+function seeing(respond: Respond, visionApiKey = '') {
+  const { request, sent } = recording(respond);
+  return { model: new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey }, request), sent };
+}
+function hearing(respond: Respond, speechApiKey = '', speechLanguage = '') {
+  const { request, sent } = recording(respond);
+  return { model: new VoiceModel({ speechBaseUrl: 'http://mock/v1', speechModel: 'hears', speechApiKey, speechLanguage }, request), sent };
+}
+const answer = (content: string, finish_reason = 'stop') => () => Response.json({ choices: [{ message: { content }, finish_reason }] });
+const reply = (kind: string, text = '') => JSON.stringify({ kind, text });
+const authorization = (init: RequestInit) => (init.headers as Record<string, string>).authorization;
+
+test('the picture model is asked with the picture alone, and with a key only if there is one', async () => {
+  for (const key of ['', 'secret']) {
+    const { model, sent } = seeing(answer(reply('photo')), key);
+    assert.equal(await model.read(png(10, 10)), '');
+    const { url, init } = sent[0]!, body = JSON.parse(init.body as string);
+    assert.equal(url, 'http://mock/v1/chat/completions');
+    assert.deepEqual([body.model, body.reasoning_effort, body.temperature], ['sees', 'none', 0]);
+    assert.deepEqual(body.messages[1].content, [{ type: 'image_url', image_url: { url: `data:image/png;base64,${png(10, 10).toString('base64')}` } }]);
+    assert.equal(authorization(init), key ? 'Bearer secret' : undefined);
+  }
+});
+test('what the picture model answers', async () => {
+  const read = (respond: Respond) => seeing(respond).model.read(png(10, 10));
+  assert.equal(await read(answer(reply('text', `  ${words} `))), words);
+  assert.equal(await read(answer(reply('text', '  '))), '');
+  assert.equal(await read(answer('```json\n' + reply('photo') + '\n```')), '');
+  await assert.rejects(read(answer(reply('unreadable'))), AttachmentRefused);
+  for (const respond of [answer(reply('photo'), 'length'), answer('{"kind":')]) {
+    await assert.rejects(read(respond), e => !(e instanceof ModelUnavailable) && !(e instanceof AttachmentRefused));
+  }
+  const { model, sent } = seeing(answer(reply('photo')));
+  await assert.rejects(model.read(Buffer.from('GIF89a, which is not sent by WhatsApp')), AttachmentRefused);
+  assert.equal(sent.length, 0);
+});
+test('the speech model is sent a form, in a language only when one is set', async () => {
+  for (const [key, language] of [['', ''], ['secret', 'he']] as const) {
+    const { model, sent } = hearing(() => Response.json({ text: ` Сбор\n в  восемь \n` }), key, language);
+    assert.equal(await model.read(tone), 'Сбор в восемь');
+    const { url, init } = sent[0]!, form = init.body as FormData, file = form.get('file') as File;
+    assert.equal(url, 'http://mock/v1/audio/transcriptions');
+    assert.deepEqual([...form.keys()].sort(), ['file', ...(language ? ['language'] : []), 'model', 'response_format']);
+    assert.deepEqual([form.get('model'), form.get('response_format'), form.get('language')], ['hears', 'json', language || null]);
+    assert.equal(file.type, 'audio/wav');
+    samplesOf(new Uint8Array(await file.arrayBuffer()));
+    assert.equal((init.headers as Record<string, string>)['content-type'], undefined);
+    assert.equal(authorization(init), key ? 'Bearer secret' : undefined);
+  }
+  assert.equal(await hearing(() => Response.json({ text: ' \n ' })).model.read(tone), '');
+});
+test('failures of a model: away, or unable to read this one', async () => {
+  const unreadable = (e: Error) => !(e instanceof ModelUnavailable) && e.name !== 'TimeoutError';
+  for (const [name, read] of [
+    ['picture', (respond: Respond) => seeing(respond).model.read(png(10, 10))],
+    ['voice', (respond: Respond) => hearing(respond).model.read(tone)],
+  ] as const) {
+    await assert.rejects(read(fail(new TypeError('fetch failed'))), ModelUnavailable, name);
+    for (const status of [500, 401, 404]) await assert.rejects(read(() => new Response('', { status })), ModelUnavailable, `${name} ${status}`);
+    for (const status of [400, 413, 422]) await assert.rejects(read(() => new Response('', { status })), unreadable, `${name} ${status}`);
+    await assert.rejects(read(fail(Object.assign(new Error('late'), { name: 'TimeoutError' }))), { name: 'TimeoutError' }, name);
+    for (const body of ['{', '{}']) await assert.rejects(read(() => new Response(body)), unreadable, `${name} ${body}`);
+  }
+});
+
+test('reading needs both an address and a model', () => {
+  const saved = { ...process.env };
+  const load = (extra: Record<string, string>) => {
+    for (const key of ['VISION_BASE_URL', 'VISION_MODEL', 'SPEECH_BASE_URL', 'SPEECH_MODEL', 'TELEGRAM_BOT_TOKEN']) delete process.env[key];
+    Object.assign(process.env, { API_TOKEN: 'x'.repeat(32), ...extra });
+    return loadEnv();
+  };
+  try {
+    for (const [prefix, model, url] of [['VISION', 'visionModel', 'visionBaseUrl'], ['SPEECH', 'speechModel', 'speechBaseUrl']] as const) {
+      assert.equal(load({})[model], '');
+      assert.throws(() => load({ [`${prefix}_BASE_URL`]: 'http://mock/v1' }), new RegExp(`${prefix}_MODEL`));
+      assert.throws(() => load({ [`${prefix}_MODEL`]: 'some' }), new RegExp(`${prefix}_BASE_URL`));
+      assert.equal(load({ [`${prefix}_BASE_URL`]: 'http://mock/v1/', [`${prefix}_MODEL`]: 'some' })[url], 'http://mock/v1');
+    }
+  } finally { process.env = saved; }
+});
+
+test('only a fresh attachment of a followed group is queued, when its kind is read', () => {
+  const media = { directPath: '/v/abc', mediaKey };
+  for (const [name, reads, message, age, history, queued] of [
+    ['fresh picture', ['image'], { imageMessage: media }, 0, false, true],
+    ['fresh voice', ['audio'], { audioMessage: media }, 0, false, true],
+    ['voice when only pictures are read', ['image'], { audioMessage: media }, 0, false, false],
+    ['picture when only voice is read', ['audio'], { imageMessage: media }, 0, false, false],
+    ['not read at all', [], { imageMessage: media }, 0, false, false],
+    ['old', ['image'], { imageMessage: media }, 30 * day, false, false],
+    ['history', ['audio'], { audioMessage: media }, 0, true, false],
+    ['video', ['image', 'audio'], { videoMessage: media }, 0, false, false],
+    ['document', ['image', 'audio'], { documentMessage: media }, 0, false, false],
+  ] as const) {
+    const { service, store } = setup();
+    service.reads = new Set(reads);
+    (new WhatsApp(service) as any).receive([{ key: { remoteJid: group, id: 'a' }, message: message as proto.IMessage, messageTimestamp: (Date.now() - age) / 1000 }], history);
+    assert.ok(row(store, 'a'), name);
+    assert.equal(!!attachment(store, 'a'), queued, name);
+    store.close();
+  }
+});

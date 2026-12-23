@@ -23,8 +23,8 @@ export function validateSources(ids: string[], messages: Message[]) {
 // handing validation an unbounded body.
 export const MAX_MODEL_RESPONSE_BYTES = 2 * 1024 * 1024;
 // A body left unread holds its connection until garbage collection, so every refusal drains it.
-const discard = (response: Response) => response.body?.cancel().catch(() => {});
-async function readCapped(response: Response, limit: number) {
+export const discard = (response: Response) => response.body?.cancel().catch(() => {});
+export async function readCapped(response: Response, limit: number) {
   const declared = Number(response.headers.get('content-length'));
   if (declared > limit) { await discard(response); throw new Error('Model response is too large'); }
   const reader = response.body?.getReader();
