@@ -4,7 +4,7 @@ import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
-/** How long a chat waits for a picture or a voice message: the time to read a dozen, and not enough to miss a call to come at once. */
+/** How long a chat waits for an attachment: the time to read a dozen pictures or one long PDF, and not enough to miss a call to come at once. */
 const ATTACHMENT_WAIT = 5 * 60000;
 /** A message that changed under its analysis while the model was running. */
 class StaleMessage extends Error {}

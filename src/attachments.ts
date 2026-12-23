@@ -43,18 +43,22 @@ async function ask(request: typeof fetch, url: string, key: string, body: string
   // A connection lost halfway through the answer is a TypeError, as one that was never made is.
   return JSON.parse(await readCapped(response, MAX_MODEL_RESPONSE_BYTES).catch(e => { throw e instanceof TypeError ? unreachable(e) : e; })) as unknown;
 }
+/** What was read without asking the model, and so says nothing about how it is. */
+export class Unasked { constructor(readonly text?: string) {} }
+/** The model answered about some pages and failed on others. The text says which. */
+export class PartlyRead extends Error { constructor(readonly text: string, cause: unknown) { super('Some pages were not read', { cause }); } }
 /**
  * Tells what an attachment says: '' when it has no words, and nothing when they cannot be made
  * out. `wanted` is asked again before the file is sent, when getting it ready took a while.
  */
-export interface AttachmentModel { read(file: Buffer, wanted: () => boolean): Promise<string | undefined> }
+export interface AttachmentModel { read(file: Buffer, wanted: () => boolean): Promise<string | undefined | Unasked> }
 
-/** `words` are those a file holds for a page, next to the picture of it. */
-export interface PageModel { read(picture: Buffer, wanted?: () => boolean, words?: string): Promise<string | undefined> }
 
-export class PictureModel implements PageModel {
+export class PictureModel implements AttachmentModel {
   constructor(private env: Pick<Env, 'visionBaseUrl' | 'visionApiKey' | 'visionModel'>, private request: typeof fetch = fetch) {}
-  async read(picture: Buffer, _wanted?: () => boolean, words = '') {
+  read(picture: Buffer) { return this.readPage(picture, ''); }
+  /** `words` are those that a file holds for a page, beside the picture of it. */
+  async readPage(picture: Buffer, words: string) {
     const type = pictureType(picture);
     if (!type) throw new AttachmentRefused('Not a picture that can be read');
     const body = await ask(this.request, `${this.env.visionBaseUrl}/chat/completions`, this.env.visionApiKey, JSON.stringify({
@@ -75,21 +79,23 @@ export class PictureModel implements PageModel {
  * and what was pasted in as a picture is missing. From the picture alone 15.2 was read as 5.2.
  */
 export class DocumentModel implements AttachmentModel {
-  constructor(private pages: PageModel) {}
+  constructor(private model: Pick<PictureModel, 'readPage'>) {}
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
-    if ('text' in content) return content.text;
+    if ('text' in content) return new Unasked(content.text);
+    if (!content.pages.some(Boolean)) return new Unasked();
     const said: (string | undefined)[] = [];
-    let answered = false, failure: unknown;
+    let answered = false, hung = 0, failure: unknown;
     for (const page of content.pages) {
       if (!wanted()) return;
+      // A model that let two pages in a row wait in vain is not asked about the rest.
+      if (!page || hung === 2) { said.push(undefined); continue; }
       try {
-        said.push(page ? await this.pages.read(Buffer.from(page.picture), wanted, page.words) : undefined);
-        answered ||= !!page;
+        said.push(await this.model.readPage(Buffer.from(page.picture), page.words));
+        answered = true; hung = 0;
       } catch (e) {
-        // One page the model cannot take is no reason to read the others again and again.
         if (away(e) || (late(e) && !answered)) throw e;
-        failure ??= e; said.push(undefined);
+        failure ??= e; hung = late(e) ? hung + 1 : 0; said.push(undefined);
       }
     }
     if (!said.some(Boolean)) {
@@ -97,7 +103,9 @@ export class DocumentModel implements AttachmentModel {
       return said.includes(undefined) ? undefined : '';
     }
     const text = said.map(text => text ?? '[Эту страницу не удалось прочитать]').filter(Boolean).join('\n\n');
-    return `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}${content.total > said.length ? `\n\n[Прочитаны только первые ${said.length} страниц из ${content.total}]` : ''}`;
+    const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}${content.total > said.length ? `\n\n[Прочитаны только первые ${said.length} страниц из ${content.total}]` : ''}`;
+    if (failure) throw new PartlyRead(whole, failure);
+    return whole;
   }
 }
 export class VoiceModel implements AttachmentModel {
@@ -133,7 +141,7 @@ export function attachmentSource(message?: proto.IMessage | null) {
   return JSON.stringify({ path: directPath, key: Buffer.from(mediaKey).toString('base64') });
 }
 // WhatsApp shrinks pictures to a few hundred kilobytes; one sent in high quality is a few
-// megabytes, and so is an hour of voice.
+// megabytes, and so are an hour of voice and most documents.
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export async function downloadAttachment(source: string, kind: 'image' | 'audio' | 'document'): Promise<Buffer> {
   const { path, key } = JSON.parse(source) as { path: string; key: string };
@@ -266,21 +274,25 @@ export class AttachmentReader {
     catch (e) { if (e instanceof AttachmentRefused || gone(e)) giveUp(e); else later(); return; }
     if (!wanted()) return;
     try {
-      const text = await this.model.read(file, wanted);
+      const answer = await this.model.read(file, wanted), unasked = answer instanceof Unasked, text = unasked ? answer.text : answer;
       if (!wanted()) return;
-      this.pause = { until: 0, count: 0 };
-      this.answers++;
-      this.trouble(null);
+      if (!unasked) {
+        this.pause = { until: 0, count: 0 };
+        this.answers++;
+        this.trouble(null);
+      }
       if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
       if (e instanceof AttachmentRefused) return giveUp(e);
       // A model that is wrongly set up, or hangs, fails on everything. So a failure speaks against
       // an attachment only when the model has answered since it last failed on the same one, and
       // a model that cannot be reached at all never does.
-      const useless = !late(e) && !(e instanceof ModelUnavailable);
-      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0 }, own = !away(e) && this.answers > before.answers;
+      const partly = e instanceof PartlyRead, useless = !partly && !late(e) && !(e instanceof ModelUnavailable);
+      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0 }, own = partly || (!away(e) && this.answers > before.answers);
       const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless };
       this.faults.set(id, fault);
+      // What was read of a document is kept once the rest of it has failed three times.
+      if (partly && fault.count === 3) return end('read', e.text);
       // A useless answer may be paid for like any other, so twelve are the end, most of a day after the first.
       if (fault.count === 3 || fault.useless === 12) return giveUp(e);
       if (own) return later();

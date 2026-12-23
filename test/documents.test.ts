@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
-import { AttachmentReader, attachmentSource, DocumentModel, pictureType } from '../src/attachments.js';
+import { crc32, deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
+import { AttachmentReader, attachmentSource, DocumentModel, PartlyRead, pictureType, Unasked } from '../src/attachments.js';
 import { DELETED, UNREAD_DOCUMENT } from '../src/db.js';
 import { MAX_PAGES, unpackDocument } from '../src/documents.js';
 import { AttachmentRefused, ModelUnavailable } from '../src/types.js';
@@ -33,9 +33,13 @@ const p = (...runs: string[]) => `<w:p w:rsidR="00A1"><w:pPr><w:jc w:val="right"
 const table = (...rows: string[][]) => `<w:tbl><w:tblPr/>${rows.map(r => `<w:tr>${r.map(c => `<w:tc><w:tcPr/>${p(c)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;
 const stream = (data: Buffer, dictionary = '') => Buffer.concat([Buffer.from(`<< ${dictionary} /Length ${data.length} >>\nstream\n`), data, Buffer.from('\nendstream')]);
 /** A PDF of so many equal pages, drawn by these commands. */
-function pdf(commands: string | Buffer, { pages = 1, box = '0 0 595 842', packed = '', extra = [] as Buffer[], resources = '/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>' } = {}) {
-  const objects = [Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'), Buffer.from(`<< /Type /Pages /Count ${pages} /Kids [${Array(pages).fill('3 0 R').join(' ')}] >>`),
-    Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [${box}] /Contents 4 0 R /Resources << ${resources} >> >>`), stream(Buffer.from(commands as string), packed), ...extra];
+function pdf(commands: string | Buffer, { pages = 1, box = '0 0 595 842', packed = '', extra = [] as Buffer[], page = '', catalog = '', scans = 0, resources = '/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>' } = {}) {
+  // A scanned page is one large grey picture, not shared with the others.
+  const scan = () => stream(deflateSync(Buffer.alloc(2480 * 3508 * 3, 130)), '/Type /XObject /Subtype /Image /Width 2480 /Height 3508 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode');
+  const scanned = Array.from({ length: scans }, (_, i) => [Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [${box}] /Contents 4 0 R /Resources << /XObject << /I ${6 + 2 * i} 0 R >> >> >>`), scan()]).flat();
+  const kids = scans ? Array.from({ length: scans }, (_, i) => `${5 + 2 * i} 0 R`) : Array(pages).fill('3 0 R');
+  const objects = [Buffer.from(`<< /Type /Catalog /Pages 2 0 R ${catalog} >>`), Buffer.from(`<< /Type /Pages /Count ${kids.length} /Kids [${kids.join(' ')}] >>`),
+    Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [${box}] /Contents 4 0 R /Resources << ${resources} >> ${page} >>`), stream(Buffer.from(commands as string), packed), ...scanned, ...extra];
   const parts = [Buffer.from('%PDF-1.7\n')], offsets: number[] = [];
   let at = parts[0]!.length;
   objects.forEach((o, i) => { const b = Buffer.concat([Buffer.from(`${i + 1} 0 obj\n`), o, Buffer.from('\nendobj\n')]); offsets.push(at); at += b.length; parts.push(b); });
@@ -61,9 +65,25 @@ test('what was struck out, and the copy of a text box for older programs, are no
   const box = `<mc:AlternateContent><mc:Choice Requires="wps">${p('Рамка')}</mc:Choice><mc:Fallback>${p('Рамка')}</mc:Fallback></mc:AlternateContent>`;
   assert.equal(await text(word(`<w:p><w:del><w:r><w:delText>в среду</w:delText></w:r></w:del><w:r><w:t>в четверг</w:t><w:tab/><w:t>9:30</w:t><w:br/><w:t>двор</w:t></w:r></w:p>${box}${p('После')}`)), 'в четверг\t9:30\nдвор\nРамка\nПосле');
 });
-test('an empty Word document has no words, and one of pictures only is not taken for it', async () => {
+test('an empty Word document has no words, and what is missing of one with pictures is said', async () => {
+  const picture = '<w:p><w:r><w:drawing><pic:pic xmlns:pic="x"/></w:drawing></w:r></w:p>';
   assert.equal(await text(word(p(' '))), '');
-  await assert.rejects(unpackDocument(word('<w:p><w:r><w:drawing><pic:pic xmlns:pic="x"/></w:drawing></w:r></w:p>')), refused(/only pictures/));
+  await assert.rejects(unpackDocument(word(picture)), refused(/only pictures/));
+  assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки в документе не прочитаны]');
+});
+test('a row stays on its line whatever its cells are made of', async () => {
+  const cell = (inside: string) => `<w:tc>${inside}</w:tc>`, br = '<w:p><w:r><w:t>8:00</w:t><w:br/><w:t>9:00</w:t></w:r></w:p>';
+  assert.equal(await text(word(`<w:tbl><w:tr>${cell(p('Пн') + p('утро'))}${cell(br)}${cell(table(['а', 'б'], ['в', 'г']) + p())}</w:tr></w:tbl>${p('После')}`)), 'Пн утро | 8:00 9:00 | а | б в | г\nПосле');
+});
+test('a text box stands apart from the words it was drawn beside', async () => {
+  const box = (before: string) => `<w:p>${before}<w:r><w:pict><w:txbxContent>${p('12 января')}</w:txbxContent></w:pict></w:r><w:r><w:t>двор</w:t></w:r></w:p>`;
+  assert.equal(await text(word(box('<w:r><w:t>Сбор в 8:00</w:t></w:r>'))), 'Сбор в 8:00\n12 января\nдвор');
+  assert.equal(await text(word(box(''))), '12 января\nдвор');
+});
+test('of tracked changes only the last state is read', async () => {
+  const moved = (tag: string) => `<w:p><w:pPr><w:rPr><w:${tag} w:id="1"/></w:rPr></w:pPr><w:${tag}RangeStart w:id="2"/><w:${tag} w:id="3"><w:r><w:t>Экскурсия 9:00</w:t></w:r></w:${tag}></w:p>`;
+  const changed = '<w:p><w:r><w:rPr><w:rPrChange w:id="4"><w:rPr><w:strike/></w:rPr></w:rPrChange></w:rPr><w:t>взять воду</w:t></w:r></w:p>';
+  assert.equal(await text(word(`${p('Пн')}${moved('moveFrom')}${p('Вт')}${moved('moveTo')}${changed}`)), 'Пн\n\nВт\nЭкскурсия 9:00\nвзять воду');
 });
 test('a very long Word document is read from its beginning', async () => {
   const said = await text(word(p('слово '.repeat(20000))));
@@ -81,6 +101,19 @@ test('the pages of a PDF are drawn as pictures, the first ten of them', async ()
   assert.deepEqual([many.pages.length, many.total], [MAX_PAGES, 24]);
   // A program may put something of its own before the document.
   assert.equal((await pages(Buffer.concat([Buffer.from('\r\n\r\n'), pdf(notice)]))).total, 1);
+});
+/** The colour in the middle of a drawn page: 255 is white. */
+const middle = ({ picture }: { picture: Uint8Array }) => {
+  const file = Buffer.from(picture), width = file.readUInt32BE(16), height = file.readUInt32BE(20), at = file.indexOf('IDAT', 0, 'latin1');
+  return inflateSync(file.subarray(at + 4, at + 4 + file.readUInt32BE(at - 4)))[(height >> 1) * (1 + width * 3) + 1 + (width >> 1) * 3];
+};
+test('ten scanned pages are all drawn, and what was typed into a form is too', { timeout: 60000 }, async () => {
+  const scans = await pages(pdf('595 0 0 842 0 0 cm /I Do', { scans: MAX_PAGES }));
+  assert.deepEqual(scans.pages.map(page => page && middle(page)), Array(MAX_PAGES).fill(130));
+  const field = Buffer.from('<< /Type /Annot /Subtype /Widget /FT /Tx /T (when) /V (15.2) /Rect [100 300 500 540] /P 3 0 R /F 4 /DA (/F1 12 Tf 0 g) /AP << /N 6 0 R >> >>');
+  const look = stream(Buffer.from('0 0 400 240 re f'), '/Type /XObject /Subtype /Form /BBox [0 0 400 240]');
+  const form = await pages(pdf('', { page: '/Annots [5 0 R]', catalog: '/AcroForm << /Fields [5 0 R] >>', extra: [field, look] }));
+  assert.ok(middle(form.pages[0]!)! < 100, `the field is ${middle(form.pages[0]!)}`);
 });
 test('a page is drawn at the same size however large it says it is, and one with no width not at all', async () => {
   const huge = Buffer.from((await pages(pdf(notice, { box: '0 0 9000000 9000000' }))).pages[0]!.picture);
@@ -113,19 +146,17 @@ test('a file that is damaged or something else is refused', { timeout: 60000 }, 
 });
 
 const reading = (...answers: (string | undefined | Error)[]) => {
-  const sent: Buffer[] = [], words: (string | undefined)[] = [];
-  return { sent, words, model: new DocumentModel({ read: async (page, _wanted, held) => { sent.push(page); words.push(held); const answer = answers[sent.length - 1]; if (answer instanceof Error) throw answer; return answer; } }) };
+  const sent: Buffer[] = [], words: string[] = [];
+  return { sent, words, model: new DocumentModel({ readPage: async (page, held) => { sent.push(page); words.push(held); const answer = answers[sent.length - 1]; if (answer instanceof Error) throw answer; return answer; } }) };
 };
-const timeout = Object.assign(new Error('late'), { name: 'TimeoutError' });
-const PAGES = '[Прочитан по изображению, даты еврейскими буквами могут быть неточны]';
+const timeout = Object.assign(new Error('late'), { name: 'TimeoutError' }), bad = new Error('truncated'), away = new ModelUnavailable('away');
+const PAGES = '[Прочитан по изображению, даты еврейскими буквами могут быть неточны]', LOST = '[Эту страницу не удалось прочитать]';
+const three = pdf(notice, { pages: 3 }), yes = () => true;
 test('the pages of a PDF are read one after another and put together', async () => {
-  const three = pdf(notice, { pages: 3 }), yes = () => true;
   for (const [answers, said] of [
     [['один', 'два', 'три'], `${PAGES}\nодин\n\nдва\n\nтри`],
-    [['один', undefined, ''], `${PAGES}\nодин\n\n[Эту страницу не удалось прочитать]`],
+    [['один', undefined, ''], `${PAGES}\nодин\n\n${LOST}`],
     [['', '', ''], ''], [['', undefined, ''], undefined], [[undefined, undefined, undefined], undefined],
-    // The model answers, so what it cannot take is that one page.
-    [['один', new Error('truncated'), 'три'], `${PAGES}\nодин\n\n[Эту страницу не удалось прочитать]\n\nтри`],
   ] as const) {
     const { model, sent, words } = reading(...answers);
     assert.equal(await model.read(three, yes), said);
@@ -133,22 +164,57 @@ test('the pages of a PDF are read one after another and put together', async () 
     assert.ok(sent.length === 3 && sent.every(page => pictureType(page) === 'image/png'));
   }
   const long = reading(...Array(MAX_PAGES).fill('слова'));
-  assert.match((await long.model.read(pdf(notice, { pages: 24 }), yes))!, /\n\n\[Прочитаны только первые 10 страниц из 24\]$/);
+  assert.match(String(await long.model.read(pdf(notice, { pages: 24 }), yes)), /\n\n\[Прочитаны только первые 10 страниц из 24\]$/);
   assert.equal(long.sent.length, MAX_PAGES);
-  // All is read again later when nobody answers, or nothing it says can be used.
-  for (const [answers, asked] of [[['один', new ModelUnavailable('away')], 2], [[timeout], 1], [['', timeout, timeout], 3], [[new Error('first'), new Error('second'), new Error('third')], 3]] as const) {
+});
+test('what was read is not lost with a page that fails, unless nobody answers', async () => {
+  for (const [answers, asked, said] of [
+    [['один', bad, 'три'], 3, `один\n\n${LOST}\n\nтри`], [['один', timeout, 'три'], 3, `один\n\n${LOST}\n\nтри`], [[bad, 'два', bad], 3, `${LOST}\n\nдва\n\n${LOST}`],
+    [['один', away], 2], [[timeout], 1], [[bad, bad, bad], 3], [['', timeout, timeout], 3], [['', bad, ''], 3],
+  ] as const) {
     const { model, sent } = reading(...answers);
-    await assert.rejects(model.read(three, yes), answers.find(a => a instanceof Error));
+    await assert.rejects(model.read(three, yes), (e: unknown) => said ? e instanceof PartlyRead && e.text === `${PAGES}\n${said}` : e === answers.find(a => a instanceof Error));
     assert.equal(sent.length, asked);
   }
+  // Two in a row that wait in vain, and the other seven are not tried.
+  const hangs = reading('один', timeout, timeout);
+  await assert.rejects(hangs.model.read(pdf(notice, { pages: 10 }), yes), PartlyRead);
+  assert.equal(hangs.sent.length, 3);
 });
-test('a document no longer wanted is not read any further, and Word needs no model', async () => {
+test('a document no longer wanted is not read any further, and the model is not asked without need', async () => {
   const { model, sent } = reading('один', 'два', 'три');
-  assert.equal(await model.read(pdf(notice, { pages: 3 }), () => sent.length < 1), undefined);
+  assert.equal(await model.read(three, () => sent.length < 1), undefined);
   assert.equal(sent.length, 1);
   const none = reading();
-  assert.equal(await none.model.read(word(p('Сбор в 8:00')), () => true), 'Сбор в 8:00');
+  assert.deepEqual(await none.model.read(word(p('Сбор в 8:00')), yes), new Unasked('Сбор в 8:00'));
+  assert.deepEqual(await none.model.read(pdf(notice, { box: '0 0 1 100000' }), yes), new Unasked());
   assert.equal(none.sent.length, 0);
+});
+const minute = 60000;
+/** Documents in a chat and a reader that finds them by name. */
+function shelf(files: Record<string, Buffer>, readPage: () => Promise<string | undefined>) {
+  const env = setup(); env.store.set('wa:status', 'connected');
+  const add = (name: string, at: number) => env.store.insert(fixture(name, { kind: 'document', text: `[Документ: ${name}${UNREAD_DOCUMENT}`, attachment: name }), at);
+  const reader = new AttachmentReader(env.service, 'document', new DocumentModel({ readPage }), undefined, async source => files[source]!);
+  const of = (name: string) => ({ ...env.store.db.prepare('SELECT a.state,m.text FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.external_id=?').get(name)! }) as { state: string; text: string };
+  return { env, add, of, tick: (at: number) => reader.tick(() => at), error: () => env.store.get('attachments:document:error', null) };
+}
+test('Word files say nothing about a model that refuses everything, and cost no PDF', { timeout: 60000 }, async () => {
+  const docx = word(p('Сбор в 8:00')), files = { pdf: pdf(notice), a: docx, b: docx, c: docx, d: docx };
+  for (const failure of [Object.assign(new Error('late'), { name: 'TimeoutError' }), away]) {
+    const { env, add, of, tick, error } = shelf(files, async () => { throw failure; });
+    let at = now; add('pdf', at); await tick(at);
+    for (const name of ['a', 'b', 'c', 'd'] as const) { add(name, at += 30 * minute); await tick(at); await tick(at += 6 * minute); assert.equal(of(name).state, 'read'); }
+    assert.equal(of('pdf').state, 'waiting'); assert.ok(error()); env.store.close();
+  }
+});
+test('a document with a page that keeps failing is tried three times, and the rest of it kept', async () => {
+  let asked = 0;
+  const { env, add, of, tick, error } = shelf({ pdf: three }, async () => { if (++asked % 3 === 2) throw bad; return 'слова'; });
+  add('pdf', now);
+  for (const [after, state] of [[0, 'waiting'], [10, 'waiting'], [30, 'read']] as const) { await tick(now + after * minute); assert.equal(of('pdf').state, state); }
+  assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nслова\n\n${LOST}\n\nслова`);
+  assert.deepEqual([asked, error()], [9, null]); env.store.close();
 });
 
 const mediaKey = Buffer.alloc(32, 7), DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';

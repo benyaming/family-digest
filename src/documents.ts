@@ -47,23 +47,27 @@ function unzip(archive: Buffer, name: string): Buffer | undefined {
     return method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: MAX_WORD_BYTES });
   }
 }
+/** A copy for older programs of what stands before it, what was moved away from here, and how words looked before they were changed. */
+const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
-  let text = '', cells = 0, copy = 0, struck = false;
-  // What Word drew once more for older programs is a copy of what stands before it.
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback)>|<(w:r|w:tc|mc:Fallback)(?: [^<>]*)?>/g)) {
-    if (open === 'mc:Fallback') copy++;
-    if (close === 'mc:Fallback') { copy--; continue; }
-    if (copy > 0) continue;
-    if (open === 'w:r') struck = false;
+  let text = '', cells = 0, skipped = 0, struck = false;
+  // Whatever would end a line, inside a cell stays on the line of its row.
+  const end = () => cells ? ' ' : '\n';
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
+    if (open && SKIPPED.includes(open)) { if (!all.endsWith('/>')) skipped++; continue; }
+    if (close && SKIPPED.includes(close)) { skipped--; continue; }
+    if (skipped > 0) continue;
+    if (words !== undefined) text += struck ? '' : words;
     else if (tag?.endsWith('strike')) struck = !/"(?:0|false|off)"/.test(all);
-    else if (words !== undefined) text += struck ? '' : words;
-    else if (tag) text += tag === 'tab' ? '\t' : tag === 'noBreakHyphen' ? '-' : '\n';
-    else if (open) cells++;
+    else if (tag) text += tag === 'tab' ? '\t' : tag === 'noBreakHyphen' ? '-' : end();
+    else if (open === 'w:r') struck = false;
+    else if (open === 'w:tc') cells++;
+    // A text box hangs in the middle of the paragraph it was drawn beside.
+    else if (open) text += /\S$/.test(text) ? end() : '';
     else if (close === 'w:tc') { cells--; text = `${text.replace(/ +$/, '')} | `; }
-    else if (close === 'w:tr') text = `${text.replace(/ \| $/, '')}\n`;
-    // Paragraphs inside a cell stay on the line of its row.
-    else text += cells ? ' ' : '\n';
+    else if (close === 'w:tr') text = text.replace(/ \| $/, '') + end();
+    else text += end();
   }
   const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
   text = text.replace(/&(?:#x([\da-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {
@@ -92,20 +96,28 @@ function png(width: number, height: number, dots: Uint8Array) {
 async function drawPages(file: Buffer): Promise<Content> {
   // All that the library works with lies in one memory, which only grows through this call.
   const grow = WebAssembly.Memory.prototype.grow;
+  let refused = false;
   WebAssembly.Memory.prototype.grow = function (pages) {
-    if (this.buffer.byteLength + pages * 65536 > MAX_MEMORY) throw new RangeError('The document takes too much memory');
+    // A smaller piece is asked for next, and may still do.
+    if ((refused = this.buffer.byteLength + pages * 65536 > MAX_MEMORY)) throw new RangeError('The document takes too much memory');
     return grow.call(this, pages);
   };
   const { PDFiumLibrary } = await import('@hyzyla/pdfium');
   const document = await (await PDFiumLibrary.init()).loadDocument(file), total = document.getPageCount(), pages: (Page | null)[] = [];
   for (let i = 0; i < Math.min(total, MAX_PAGES); i++) {
+    let page: ReturnType<typeof document.getPage> | undefined;
+    refused = false;
     try {
-      const page = document.getPage(i), { originalWidth, originalHeight } = page.getOriginalSize(), scale = LONG_SIDE / Math.max(originalWidth, originalHeight);
-      const drawn = await page.render({ scale, render: async ({ width, height, data }) => png(width, height, data) });
+      page = document.getPage(i);
+      const { originalWidth, originalHeight } = page.getOriginalSize(), scale = LONG_SIDE / Math.max(originalWidth, originalHeight);
+      const drawn = await page.render({ scale, renderFormFields: true, render: async ({ width, height, data }) => png(width, height, data) });
       let words = '';
       try { words = page.getText().trim().slice(0, MAX_PAGE_CHARACTERS); } catch { /* the picture will do */ }
-      pages.push(drawn.width && drawn.height ? { picture: drawn.data, words } : null);
+      // What there is no memory for is left out of the picture without a word.
+      pages.push(drawn.width && drawn.height && !refused ? { picture: drawn.data, words } : null);
     } catch { pages.push(null); }
+    // An open page keeps all its pictures unpacked.
+    finally { page?.close(); }
   }
   return { pages, total };
 }
@@ -114,8 +126,9 @@ async function open(file: Buffer): Promise<{ content: Content } | { refused: str
   if (file.subarray(0, 1024).includes('%PDF-')) return { content: await drawPages(file) };
   const xml = file.toString('latin1', 0, 4) === 'PK\x03\x04' ? unzip(file, 'word/document.xml') : undefined;
   if (!xml) return { refused: 'Not a PDF or Word document' };
-  const text = wordText(xml.toString('utf8'));
-  // A notice may be a picture pasted into an empty page.
-  return text || !/<(?:pic:pic|v:imagedata)\b/.test(xml.toString('utf8')) ? { content: { text } } : { refused: 'The document holds only pictures' };
+  const source = xml.toString('utf8'), text = wordText(source);
+  // A notice may be a picture pasted into a page with nothing but a greeting on it.
+  if (!/<(?:pic:pic|v:imagedata)\b/.test(source)) return { content: { text } };
+  return text ? { content: { text: `${text}\n[Картинки в документе не прочитаны]` } } : { refused: 'The document holds only pictures' };
 }
 if (!isMainThread && workerData?.task === TASK) parentPort!.postMessage(await open(Buffer.from(workerData.file)));
