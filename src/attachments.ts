@@ -1,4 +1,4 @@
-import { DisconnectReason, downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
+import { downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
 import { OggOpusDecoder } from 'ogg-opus-decoder';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -82,8 +82,9 @@ export class VoiceModel implements AttachmentModel {
 const once = (message: unknown): boolean => Object.entries(message ?? {}).some(([name, part]) => part instanceof Object && (name.startsWith('viewOnceMessage') || part.viewOnce || once(part.message)));
 /** The part of a message that is needed to fetch its attachment later, or nothing when it cannot be. */
 export function attachmentSource(message?: proto.IMessage | null) {
-  const content = normalizeMessageContent(message);
-  const media = content?.imageMessage ?? content?.audioMessage;
+  const { imageMessage, audioMessage } = normalizeMessageContent(message) ?? {};
+  // Music and other sound files come the same way as what somebody said, without its mark.
+  const media = imageMessage ?? (audioMessage?.ptt ? audioMessage : undefined);
   // What its sender wanted seen or heard once is not to be kept in words.
   if (!media || once(message)) return;
   const { directPath, mediaKey } = media;
@@ -179,9 +180,9 @@ export class AttachmentReader {
   private stopped = false;
   /** While the model is away, when to ask again, and how often it was asked in vain. */
   private pause = { until: 0, count: 0 };
-  /** How often the model has answered, and for each attachment how often it had when it last failed on it, and the failures that count. */
+  /** How often the model has answered. For each attachment, how often it had when it last failed on it, the failures that count, and the useless answers. */
   private answers = 0;
-  private faults = new Map<string, { answers: number; count: number }>();
+  private faults = new Map<string, { answers: number; count: number; useless: number }>();
   private told: string | null = null;
   constructor(private service: FamilyService, readonly kind: 'image' | 'audio', private model: AttachmentModel, private log?: Pick<Logger, 'warn'>, private download = downloadAttachment) {}
   stop() { this.stopped = true; }
@@ -199,7 +200,7 @@ export class AttachmentReader {
   /** Whoever unlinks WhatsApp, here or on the phone, expects nothing more to be fetched. What waits goes on once a new link is made. */
   private linked() {
     const { store } = this.service;
-    return store.get<string | null>('wa:lastConnected', null) !== '' && store.get<string>('wa:status', '') !== `needs_attention:${DisconnectReason.loggedOut}`;
+    return store.get<string | null>('wa:lastConnected', null) !== '' && !store.get<string>('wa:status', '').startsWith('needs_attention');
   }
   /** What /status says about the model, and once the log. */
   private trouble(error: string | null) {
@@ -239,16 +240,18 @@ export class AttachmentReader {
       // an attachment only when the model has answered since it last failed on the same one, and
       // a model that cannot be reached at all never does.
       const away = e instanceof ModelUnavailable && !(e instanceof RequestRefused);
-      const { answers, count } = this.faults.get(id) ?? { answers: this.answers, count: 0 }, own = !away && this.answers > answers;
-      this.faults.set(id, { answers: this.answers, count: count + +own });
-      if (own) { if (count === 2) giveUp(e); else later(); return; }
+      const late = (e as Error)?.name === 'TimeoutError', useless = !late && !(e instanceof ModelUnavailable);
+      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0 }, own = !away && this.answers > before.answers;
+      const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless };
+      this.faults.set(id, fault);
+      // A useless answer may be paid for like any other, so twelve are the end, most of a day after the first.
+      if (fault.count === 3 || fault.useless === 12) return giveUp(e);
+      if (own) return later();
       // Only our own words here too. The next one asked about is another, in case only this one
       // brings the model down. It is not put off for as long as a bad one: the model may be back
       // at any moment.
-      const late = (e as Error)?.name === 'TimeoutError', useless = !late && !(e instanceof ModelUnavailable);
       this.trouble(useless ? 'Attachment model gives answers that cannot be used' : late ? 'Attachment model does not answer in time' : (e as Error).message);
       this.pause = { until: clock() + Math.min(5, 2 ** this.pause.count) * MINUTE, count: this.pause.count + 1 };
-      // A useless answer may be paid for like any other, so it is not asked for every few minutes.
       later(useless ? 360 : 15);
     }
   }

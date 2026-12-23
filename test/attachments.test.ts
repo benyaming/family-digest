@@ -545,16 +545,21 @@ test('a failure speaks against an attachment only when the model has answered si
     let broken = true;
     const env = reading(setup(), source => { if (broken || source === 'a') throw error; return words; });
     const error_ = () => env.store.get('attachments:image:error', null);
-    const run = async (hours: number) => { for (let i = 0; i < hours * 12; i++) await env.tick(env.clock.at + 5 * minute); };
+    // One attachment at a time, whenever the reader itself would have come to it.
+    const turn = async (name: string) => {
+      env.store.db.prepare("UPDATE attachments SET next_at=CASE WHEN message_id=? THEN 0 ELSE 9e15 END").run(String(row(env.store, name).id));
+      await env.tick(env.clock.at + 10 * minute);
+    };
     post(env, 'a'); post(env, 'b');
-    await run(24);
+    for (const name of ['a', 'b', 'a', 'b', 'a', 'b']) await turn(name);
     assert.deepEqual([state(env, 'a'), state(env, 'b'), error_()], ['waiting', 'waiting', status]);
     broken = false;
-    // One success after another, and time enough after each for the bad one to be tried again.
     for (const [i, name] of ['b', 'more0', 'more1'].entries()) {
       if (i) post(env, name, {}, env.clock.at);
-      await run(13);
+      await turn(name);
       assert.equal(state(env, name), 'read');
+      // The first failure after each success counts, the second does not.
+      await turn('a'); if (i < 2 || !givenUp) await turn('a');
       assert.equal(state(env, 'a'), givenUp && i === 2 ? 'failed' : 'waiting', `${error.message} ${i}`);
     }
     assert.ok(!env.warnings.some(w => w.includes('quotes')));
@@ -626,7 +631,7 @@ test('a message deleted, or its group turned off, during the download is never s
   }
 });
 test('nothing is fetched or sent while WhatsApp is unlinked, and what waits goes on after', async () => {
-  for (const [key, off, on] of [['wa:lastConnected', '', '2026-09-07T12:00:00.000Z'], ['wa:status', 'needs_attention:401', 'connected']] as const) {
+  for (const [key, off, on] of [['wa:lastConnected', '', '2026-09-07T12:00:00.000Z'], ['wa:status', 'needs_attention:401', 'connected'], ['wa:status', 'needs_attention:440', 'connected']] as const) {
     let during = () => {};
     const env = reading(setup(), undefined, () => { during(); return Buffer.from('file'); });
     post(env, 'a');
@@ -644,20 +649,29 @@ test('a recording that is no longer wanted once it is unpacked is not sent', asy
   assert.deepEqual([asked, sent.length], [[0], 0]);
   assert.equal(await model.read(tone, () => true), 'слова');
 });
-test('answers that cannot be used are asked for ever more rarely', async () => {
-  const env = reading(setup(), fail(new Error('truncated')));
-  post(env, 'a');
-  for (let i = 0; i < 14 * 24 * 12; i++) await env.tick(env.clock.at + 5 * minute);
-  assert.equal(state(env, 'a'), 'waiting');
-  assert.ok(env.asked.length > 50 && env.asked.length < 70, `${env.asked.length} in two weeks`); env.store.close();
+test('answers that cannot be used are asked for twelve times in most of a day, whatever else goes wrong', async () => {
+  // Before the first of them the model is away, or the file cannot be fetched, for long.
+  for (const trouble of [undefined, 'model', 'download']) {
+    let clear = !trouble, useless = 0;
+    const env = reading(setup(), () => { if (!clear) throw new ModelUnavailable('Attachment model returned HTTP 503'); useless++; throw new Error('truncated'); },
+      () => { if (!clear && trouble === 'download') throw new TypeError('fetch failed'); return Buffer.from('file'); });
+    const run = async (hours: number) => { for (let i = 0; i < hours * 12; i++) await env.tick(env.clock.at + 5 * minute); };
+    post(env, 'a');
+    if (trouble) { await run(24); clear = true; }
+    await run(18);
+    assert.deepEqual([state(env, 'a'), useless > 2 && useless < 12], ['waiting', true], `${trouble} ${useless}`);
+    await run(14 * 24);
+    assert.deepEqual([state(env, 'a'), useless], ['failed', 12], `${trouble}`); env.store.close();
+  }
 });
-test('a group turned off while its attachment is read keeps it waiting', async () => {
-  const base = setup();
-  const env = reading(base, () => { base.service.setGroups([]); return words; });
-  post(env, 'a'); await env.tick();
-  assert.equal(state(env, 'a'), 'waiting');
-  assert.equal(row(env.store, 'a').text, UNREAD_PICTURE);
-  assert.equal(env.asked.length, 1); env.store.close();
+test('turning a group off drops what waits there for good, the one being read included', async () => {
+  const base = setup({}, { groups: [{ id: group, name: 'Класс' }, { id: 'other@g.us', name: 'Сад' }] }), both = base.service.groups;
+  const env = reading(base, () => { base.service.setGroups(both.slice(1)); return words; });
+  post(env, 'a'); post(env, 'b'); post(env, 'elsewhere', { chatId: 'other@g.us' }, now + hour);
+  await env.tick();
+  for (const name of ['a', 'b']) assert.deepEqual([state(env, name), attachment(env.store, name)!.source, row(env.store, name).text], ['failed', null, UNREAD_PICTURE]);
+  base.service.setGroups(both); await env.tick(now + 2 * hour);
+  assert.deepEqual([env.asked, state(env, 'a')], [['a', 'elsewhere'], 'failed']); env.store.close();
 });
 test('two ticks at once do not read twice, and a stopped reader reads no further', async () => {
   let release!: (text: string) => void;
@@ -775,17 +789,17 @@ const mediaKey = Buffer.alloc(32, 7);
 test('only a path and a key are kept of an attachment', () => {
   const media = { directPath: '/v/abc', mediaKey, url: 'https://example.org/elsewhere' };
   for (const message of [
-    { imageMessage: media }, { audioMessage: media }, { ephemeralMessage: { message: { imageMessage: media } } }, { ephemeralMessage: { message: { audioMessage: media } } },
+    { imageMessage: media }, { audioMessage: { ...media, ptt: true } }, { ephemeralMessage: { message: { imageMessage: media } } }, { ephemeralMessage: { message: { audioMessage: { ...media, ptt: true } } } },
   ] as proto.IMessage[]) assert.deepEqual(JSON.parse(attachmentSource(message)!), { path: '/v/abc', key: mediaKey.toString('base64') });
   for (const bad of [
     { mediaKey }, { directPath: '@example.org/x', mediaKey }, { directPath: 'https://example.org/x', mediaKey }, { directPath: '//example.org/x', mediaKey },
     { directPath: `/${'a'.repeat(2000)}`, mediaKey }, { directPath: '/v', mediaKey: Buffer.alloc(31) }, { directPath: '/v' },
-  ]) for (const message of [{ imageMessage: bad }, { audioMessage: bad }]) assert.equal(attachmentSource(message), undefined, JSON.stringify(bad).slice(0, 60));
-  for (const message of [{ videoMessage: media }, { documentMessage: media }, {}, null]) assert.equal(attachmentSource(message as proto.IMessage), undefined);
+  ]) for (const message of [{ imageMessage: bad }, { audioMessage: { ...bad, ptt: true } }]) assert.equal(attachmentSource(message), undefined, JSON.stringify(bad).slice(0, 60));
+  for (const message of [{ videoMessage: media }, { documentMessage: media }, { audioMessage: media }, {}, null]) assert.equal(attachmentSource(message as proto.IMessage), undefined);
 });
 test('what was sent to be seen or heard once is not kept', () => {
-  const media = { directPath: '/v/abc', mediaKey };
   for (const key of ['imageMessage', 'audioMessage'] as const) {
+    const media = { directPath: '/v/abc', mediaKey, ...(key === 'audioMessage' ? { ptt: true } : {}) };
     const once: [string, proto.IMessage][] = [['flag on the media', { [key]: { ...media, viewOnce: true } }],
       ...(['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'] as const).map(wrapper => [wrapper, { [wrapper]: { message: { [key]: media } } }] as [string, proto.IMessage])];
     for (const [name, message] of once) {
@@ -912,12 +926,12 @@ test('only a fresh attachment of a followed group is queued, when its kind is re
   const media = { directPath: '/v/abc', mediaKey };
   for (const [name, reads, message, age, history, queued] of [
     ['fresh picture', ['image'], { imageMessage: media }, 0, false, true],
-    ['fresh voice', ['audio'], { audioMessage: media }, 0, false, true],
-    ['voice when only pictures are read', ['image'], { audioMessage: media }, 0, false, false],
+    ['fresh voice', ['audio'], { audioMessage: { ...media, ptt: true } }, 0, false, true],
+    ['voice when only pictures are read', ['image'], { audioMessage: { ...media, ptt: true } }, 0, false, false],
     ['picture when only voice is read', ['audio'], { imageMessage: media }, 0, false, false],
     ['not read at all', [], { imageMessage: media }, 0, false, false],
     ['old', ['image'], { imageMessage: media }, 30 * day, false, false],
-    ['history', ['audio'], { audioMessage: media }, 0, true, false],
+    ['history', ['audio'], { audioMessage: { ...media, ptt: true } }, 0, true, false],
     ['video', ['image', 'audio'], { videoMessage: media }, 0, false, false],
     ['document', ['image', 'audio'], { documentMessage: media }, 0, false, false],
   ] as const) {

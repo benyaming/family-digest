@@ -69,6 +69,7 @@ export class FamilyService {
     const before = new Set(this.groups.map(g => g.id));
     const added = groups.map(g => g.id).filter(id => !before.has(id));
     this.store.set('groups:selected', groups);
+    this.store.abandonAttachments([...before].filter(id => !groups.some(g => g.id === id)));
     if (added.length) this.store.set('wa:backfill', [...new Set([...this.store.get<string[]>('wa:backfill', []), ...added])]);
   }
   // Kids are managed from chat like groups are; config.json seeds the first run.

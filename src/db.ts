@@ -220,6 +220,10 @@ export class Store {
   }
   /** Gives up on attachments nobody could read for so long that they are no longer to be had. */
   expireAttachments(before: number) { this.db.prepare("UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND received_at<?").run(before); }
+  /** Whoever turns a group off expects no more of it to be read, what already waits included. */
+  abandonAttachments(chats: string[]) {
+    this.db.prepare(`UPDATE attachments SET state='failed',source=NULL WHERE state='waiting' AND message_id IN (SELECT id FROM messages WHERE chat_id IN (${chats.map(() => '?')}))`).run(...chats);
+  }
   /**
    * Gives a stored message new words. Only an edit that changes them is a new revision. WhatsApp
    * can redeliver the same edit, and treating a replay as a revision would reopen completed work
