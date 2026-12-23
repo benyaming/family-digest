@@ -421,8 +421,10 @@ export class WhatsApp {
       const linked = syncType !== undefined && syncType !== null && syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND;
       const since = linked ? this.service.store.get<number | null>('wa:missedSince', null) : null;
       const missed = (message: WAMessage) => since !== null && Number(message.messageTimestamp) * 1000 > since;
-      this.receive(messages.filter(m => !missed(m)), true);
-      this.receive(messages.filter(missed), false);
+      // The newest come first, and an edit or a deletion changes only a message already stored.
+      const said = [...messages].reverse().sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp));
+      this.receive(said.filter(m => !missed(m)), true);
+      this.receive(said.filter(missed), false);
     }));
     socket.ev.on('chats.upsert', live(chats => this.noteChats(chats || [])));
     socket.ev.on('chats.update', live(chats => this.noteChats(chats as { id?: string | null; archived?: boolean | null; conversationTimestamp?: unknown }[])));

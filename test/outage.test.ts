@@ -385,6 +385,19 @@ test('what WhatsApp held back while the service was offline is read like the res
   assert.equal(store.stats().messages, 4, 'what is too old to alert about is kept as history');
   link.stop(); store.close();
 });
+test('missed history is read as it was said, though WhatsApp sends the newest first', async () => {
+  const { service, store } = setup(), at = Math.floor(Date.now() / 1000) * 1000;
+  whatsapp(service, 'needs_attention:401', at - 2 * day); sqliteAuth(store); (new WhatsApp(service) as any).forgetSession();
+  const { link, handlers, message, pending } = await client(service);
+  const about = (id: string, when: number, protocolMessage: object) => ({ ...message(`${id}-changed`, when), message: { protocolMessage: { key: { id }, ...protocolMessage } } });
+  handlers['messaging-history.set']!({ syncType: proto.HistorySync.HistorySyncType.RECENT, chats: [], messages: [
+    about('deleted', at - hour, { type: 0 }), about('edited', at - 2 * hour, { type: 14, timestampMs: at - 2 * hour, editedMessage: { conversation: 'איסוף ב-12:00' } }),
+    message('second', at - 5 * hour), message('first', at - 5 * hour), message('deleted', at - 6 * hour), message('edited', at - 7 * hour),
+  ] });
+  assert.deepEqual(pending(), ['first', 'second', 'edited']);
+  assert.equal(store.pending([group]).at(-1)!.text, 'איסוף ב-12:00');
+  link.stop(); store.close();
+});
 test('history is new only to a device linked again, and only since the last one was heard', async () => {
   const { INITIAL_BOOTSTRAP, RECENT, FULL, ON_DEMAND } = proto.HistorySync.HistorySyncType;
   for (const [heard, syncType, expected] of [
