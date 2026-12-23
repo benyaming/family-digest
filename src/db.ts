@@ -191,8 +191,8 @@ export class Store {
   }
   /**
    * What can still be repeated, changed or called off: told or mentioned within two weeks, not
-   * yet past, or still queued. The limit only bounds the prompt; it is several times what a
-   * family's groups produce in two weeks, and what is queued or ahead comes first.
+   * yet past, or still queued. The limit is several times what a family's groups
+   * produce in two weeks, and what is queued or ahead comes first.
    */
   openEvents(now = Date.now(), limit = 100): FamilyEvent[] {
     return this.db.prepare(`SELECT id,occurrence,title,told,children,chats,basis,urgent,due_at dueAt,said_at saidAt FROM events

@@ -1121,6 +1121,21 @@ test('a change told for two children leaves with either group whose words it may
   assert.match(seen[2]!, /у школы/); assert.doesNotMatch(seen[3]!, /у школы/);
   store.close();
 });
+test('what was told never takes more room than a message, and what is ahead stays', async () => {
+  const seen: string[][] = [], sizes: number[] = [];
+  const { service, store } = setup({ analyze: async (_, context) => {
+    const known = knownOf(context); seen.push(known.flatMap(e => e.told.map(t => t.title))); sizes.push(JSON.stringify(known).length);
+    return { overview: '', memories: [], findings: [] };
+  } }, { chunkCharacters: 4000 });
+  const add = (title: string, dueAt: number | null, at: number, length = 1000) => store.addEvent({ title, told: 'x'.repeat(length), children: [], chats: [], dueAt, basis: 'announcement', urgent: false, saidAt: at }, at);
+  add('ahead', now + 86400000, now - 90000);
+  for (let i = 0; i < 6; i++) add(`recent ${i}`, null, now - 1000 * i);
+  add('huge', now + 86400000, now, 9000);
+  await read(service, 'a');
+  assert.deepEqual(seen, [['ahead', 'recent 0', 'recent 1']]);
+  assert.ok(sizes[0]! <= 4000, String(sizes[0]));
+  store.close();
+});
 test('an old post edited today is read; one left as it was is not', async () => {
   const read: string[] = [];
   const { service, store } = setup({ analyze: async messages => { read.push(messages[0]!.external_id); return { overview: '', memories: [], findings: [] }; } });

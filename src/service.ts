@@ -190,10 +190,18 @@ export class FamilyService {
           const context = earlier.reverse().filter(m => m.text.length < 2000);
           // Compared with what was told for this group's children. What another child's
           // parents know only helps to recognise the event.
+          let room = this.config.chunkCharacters;
           const knownEvents = [...this.knownEvents(now)].map(([id, events]) => {
             const own = this.toldFor(events, this.audience(group));
             return { id, told: (own.length ? own : events).map(e => ({ children: e.children, title: e.title, text: e.told, basis: e.basis,
               saidAt: e.saidAt, dueAt: e.dueAt && new Date(e.dueAt).toISOString() })) };
+          }).filter(event => {
+            // What was told may take as much room as a message, or a model with a small window
+            // could read nothing at all. What is queued or ahead was put first.
+            const size = JSON.stringify(event).length;
+            if (size > room) return false;
+            room -= size;
+            return true;
           });
           // A message larger than one model call is split. Every fragment is analysed and
           // their findings are collected into one decision, so an action in the first part
