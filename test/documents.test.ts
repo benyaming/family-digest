@@ -70,6 +70,9 @@ test('merged cells keep the others under their own days', async () => {
   // How cells were merged before a tracked change is no more.
   const once = '<w:tcPrChange w:id="1"><w:tcPr><w:gridSpan w:val="2"/></w:tcPr></w:tcPrChange>', before = '<w:trPrChange w:id="2"><w:trPr><w:gridBefore w:val="1"/></w:trPr></w:trPrChange>';
   assert.equal(await text(word(`<w:tbl>${row(cell('Бассейн', once) + cell('Экскурсия'), before)}</w:tbl>`)), 'Бассейн | Экскурсия');
+  // A row that was deleted is no more, whatever is left in it. A deleted end of a paragraph is no deleted row.
+  const deleted = '<w:del w:id="3" w:author="x"/>', mark = `<w:tc><w:p><w:pPr><w:rPr>${deleted}</w:rPr></w:pPr><w:r><w:t>Хор</w:t></w:r></w:p></w:tc>`;
+  assert.equal(await text(word(`<w:tbl>${row(cell('Вс') + cell('Пн'))}${row(cell('Счёт') + `<w:tc><w:tbl>${row(cell('б'))}</w:tbl></w:tc>`, deleted)}${row(cell('Лес'), '<w:del w:id="4"></w:del>')}${row(mark + cell(`Бассейн</w:t></w:r><w:del w:id="5"><w:r><w:t>13:00</w:t></w:r></w:del><w:r><w:t>`))}</w:tbl>`)), 'Вс | Пн\nХор | Бассейн');
   // A table in a cell has rows of its own, and a cell without a table none.
   assert.equal(await text(word(`<w:tbl>${row(cell('А') + `<w:tc><w:tbl>${row(cell('б') + cell('в'))}${row(cell('г'))}</w:tbl>${p()}</w:tc>` + cell('Д'))}</w:tbl></w:tc>${p('После')}`)), 'А | б | в г | Д\nПосле');
 });
@@ -122,6 +125,10 @@ test('words in a style that hides them are not read', async () => {
     + `<w:p><w:pPr><w:pStyle w:val="Note"/></w:pPr>${run('', 'з')}${run('<w:vanish w:val="0"/>', 'И')}${run('', 'к')}</w:p>${p('Л')}`;
   const named = (target: string) => zip({ 'word/document.xml': `<w:document ><w:body>${body}</w:body></w:document>`, 'word/_rels/document.xml.rels': `<Relationships><Relationship Id="rId1" Type="${kind}/styles" Target="${target}"/></Relationships>`, 'word/styles2.xml': styles });
   for (const target of ['styles2.xml', '/word/styles2.xml']) assert.equal(await text(named(target)), 'ВГДЕЖ\nИ\nЛ');
+  // Named in another way the file allows, or not at all.
+  for (const names of [`<Relationship Target='styles.xml'\nType='${kind}/styles' Id='rId1'/>`, '', `<Relationship Type="${kind}/styles" Target="../word/styles.xml"/>`]) {
+    assert.equal(await text(zip({ 'word/document.xml': `<w:document ><w:body>${body}</w:body></w:document>`, 'word/_rels/document.xml.rels': `<Relationships>${names}</Relationships>`, 'word/styles.xml': styles })), 'ВГДЕЖ\nИ\nЛ', names);
+  }
 });
 test('a text box stands apart from the words it was drawn beside', async () => {
   const box = (before: string) => `<w:p>${before}<w:r><w:pict><w:txbxContent>${p('12 января')}</w:txbxContent></w:pict></w:r><w:r><w:t>двор</w:t></w:r></w:p>`;
