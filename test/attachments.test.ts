@@ -879,7 +879,7 @@ test('the picture model is asked with the picture alone, and with a key only if 
 });
 test('the words a file holds for a page go with the picture of it, as data', async () => {
   const { model, sent } = seeing(answer(reply('text', words)));
-  await model.read(png(10, 10)); await model.read(png(10, 10), undefined, 'Сбор 15.2 "двор"');
+  await model.read(png(10, 10)); await model.readPage(png(10, 10), 'Сбор 15.2 "двор"');
   const [alone, both] = sent.map(({ init }) => JSON.parse(init.body as string).messages);
   assert.ok(both[0].content.startsWith(alone[0].content) && both[0].content.length > alone[0].content.length);
   assert.equal(both[1].content.length, 2);

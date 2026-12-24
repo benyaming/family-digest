@@ -96,17 +96,19 @@ function png(width: number, height: number, dots: Uint8Array) {
 async function drawPages(file: Buffer): Promise<Content> {
   // All that the library works with lies in one memory, which only grows through this call.
   const grow = WebAssembly.Memory.prototype.grow;
-  let refused = false;
+  let refused = 0, lost = false;
   WebAssembly.Memory.prototype.grow = function (pages) {
-    // A smaller piece is asked for next, and may still do.
-    if ((refused = this.buffer.byteLength + pages * 65536 > MAX_MEMORY)) throw new RangeError('The document takes too much memory');
+    // Each time more than is needed is asked for first, then less, and the third time just enough.
+    refused = this.buffer.byteLength + pages * 65536 > MAX_MEMORY ? refused + 1 : 0;
+    if (refused >= 3) lost = true;
+    if (refused) throw new RangeError('The document takes too much memory');
     return grow.call(this, pages);
   };
   const { PDFiumLibrary } = await import('@hyzyla/pdfium');
   const document = await (await PDFiumLibrary.init()).loadDocument(file), total = document.getPageCount(), pages: (Page | null)[] = [];
   for (let i = 0; i < Math.min(total, MAX_PAGES); i++) {
     let page: ReturnType<typeof document.getPage> | undefined;
-    refused = false;
+    refused = 0; lost = false;
     try {
       page = document.getPage(i);
       const { originalWidth, originalHeight } = page.getOriginalSize(), scale = LONG_SIDE / Math.max(originalWidth, originalHeight);
@@ -114,7 +116,7 @@ async function drawPages(file: Buffer): Promise<Content> {
       let words = '';
       try { words = page.getText().trim().slice(0, MAX_PAGE_CHARACTERS); } catch { /* the picture will do */ }
       // What there is no memory for is left out of the picture without a word.
-      pages.push(drawn.width && drawn.height && !refused ? { picture: drawn.data, words } : null);
+      pages.push(drawn.width && drawn.height && !lost ? { picture: drawn.data, words } : null);
     } catch { pages.push(null); }
     // An open page keeps all its pictures unpacked.
     finally { page?.close(); }
@@ -124,11 +126,14 @@ async function drawPages(file: Buffer): Promise<Content> {
 async function open(file: Buffer): Promise<{ content: Content } | { refused: string }> {
   // Some programs put a few bytes of their own before a PDF.
   if (file.subarray(0, 1024).includes('%PDF-')) return { content: await drawPages(file) };
-  const xml = file.toString('latin1', 0, 4) === 'PK\x03\x04' ? unzip(file, 'word/document.xml') : undefined;
-  if (!xml) return { refused: 'Not a PDF or Word document' };
-  const source = xml.toString('utf8'), text = wordText(source);
-  // A notice may be a picture pasted into a page with nothing but a greeting on it.
-  if (!/<(?:pic:pic|v:imagedata)\b/.test(source)) return { content: { text } };
-  return text ? { content: { text: `${text}\n[Картинки в документе не прочитаны]` } } : { refused: 'The document holds only pictures' };
+  const zipped = file.toString('latin1', 0, 4) === 'PK\x03\x04';
+  // Most programs call the words of a document word/document.xml, and some Word itself does not.
+  const main = zipped && unzip(file, '_rels/.rels')?.toString('utf8').match(/<Relationship [^<>]*\/officeDocument"[^<>]*>/)?.[0].match(/ Target="\/?([^"]+)"/)?.[1];
+  const source = zipped && unzip(file, main || 'word/document.xml')?.toString('utf8');
+  if (!source || !/<w:document[ >]/.test(source)) return { refused: 'Not a PDF or Word document' };
+  const text = wordText(source);
+  // A notice may be a picture, a diagram or another file put into a page with only a greeting on it.
+  if (!/<(?:pic:pic|v:imagedata|dgm:relIds|cx?:chart|o:OLEObject|w:altChunk)[ >/]/.test(source)) return { content: { text } };
+  return text ? { content: { text: `${text}\n[Картинки и вставки в документе не прочитаны]` } } : { refused: 'The document holds only pictures or other files' };
 }
 if (!isMainThread && workerData?.task === TASK) parentPort!.postMessage(await open(Buffer.from(workerData.file)));

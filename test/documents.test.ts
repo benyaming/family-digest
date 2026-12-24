@@ -32,10 +32,10 @@ const word = (body: string, packed = true) => zip({ '[Content_Types].xml': '<Typ
 const p = (...runs: string[]) => `<w:p w:rsidR="00A1"><w:pPr><w:jc w:val="right"/></w:pPr>${runs.map(r => `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${r}</w:t></w:r>`).join('')}</w:p>`;
 const table = (...rows: string[][]) => `<w:tbl><w:tblPr/>${rows.map(r => `<w:tr>${r.map(c => `<w:tc><w:tcPr/>${p(c)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;
 const stream = (data: Buffer, dictionary = '') => Buffer.concat([Buffer.from(`<< ${dictionary} /Length ${data.length} >>\nstream\n`), data, Buffer.from('\nendstream')]);
+const scan = (width = 2480, height = 3508) => stream(deflateSync(Buffer.alloc(width * height * 3, 130), { level: 1 }), `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode`);
 /** A PDF of so many equal pages, drawn by these commands. */
 function pdf(commands: string | Buffer, { pages = 1, box = '0 0 595 842', packed = '', extra = [] as Buffer[], page = '', catalog = '', scans = 0, resources = '/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>' } = {}) {
   // A scanned page is one large grey picture, not shared with the others.
-  const scan = () => stream(deflateSync(Buffer.alloc(2480 * 3508 * 3, 130)), '/Type /XObject /Subtype /Image /Width 2480 /Height 3508 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode');
   const scanned = Array.from({ length: scans }, (_, i) => [Buffer.from(`<< /Type /Page /Parent 2 0 R /MediaBox [${box}] /Contents 4 0 R /Resources << /XObject << /I ${6 + 2 * i} 0 R >> >> >>`), scan()]).flat();
   const kids = scans ? Array.from({ length: scans }, (_, i) => `${5 + 2 * i} 0 R`) : Array(pages).fill('3 0 R');
   const objects = [Buffer.from(`<< /Type /Catalog /Pages 2 0 R ${catalog} >>`), Buffer.from(`<< /Type /Pages /Count ${kids.length} /Kids [${kids.join(' ')}] >>`),
@@ -69,7 +69,19 @@ test('an empty Word document has no words, and what is missing of one with pictu
   const picture = '<w:p><w:r><w:drawing><pic:pic xmlns:pic="x"/></w:drawing></w:r></w:p>';
   assert.equal(await text(word(p(' '))), '');
   await assert.rejects(unpackDocument(word(picture)), refused(/only pictures/));
-  assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки в документе не прочитаны]');
+  assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки и вставки в документе не прочитаны]');
+  for (const part of ['<w:drawing><dgm:relIds r:dm="rId4"/></w:drawing>', '<w:drawing><c:chart r:id="rId5"/></w:drawing>', '<w:object><o:OLEObject Type="Embed"/></w:object>']) {
+    assert.match(await text(word(`${p('Расписание:')}<w:p><w:r>${part}</w:r></w:p>`)), /вставки в документе не прочитаны/);
+  }
+  await assert.rejects(unpackDocument(word('<w:altChunk r:id="rId6"/>')), refused(/only pictures/));
+  // A box that was drawn is not a picture.
+  assert.equal(await text(word(`<w:p><w:r><w:drawing><wps:wsp><wps:txbx><w:txbxContent>${p('Сбор')}</w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r></w:p>`)), 'Сбор');
+});
+test('the words of a Word file are found under whatever name it gives', async () => {
+  const xml = `<w:document xmlns:w="x"><w:body>${p('Сбор в 8:00')}</w:body></w:document>`, kind = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const names = (target: string) => `<?xml version="1.0"?><Relationships><Relationship Id="rId3" Type="${kind}/extended-properties" Target="docProps/app.xml"/><Relationship Id="rId1" Type="${kind}/officeDocument" Target="${target}"/></Relationships>`;
+  for (const target of ['word/document2.xml', '/word/document2.xml']) assert.equal(await text(zip({ '_rels/.rels': names(target), 'word/document2.xml': xml })), 'Сбор в 8:00');
+  await assert.rejects(unpackDocument(zip({ '_rels/.rels': names('xl/workbook.xml'), 'xl/workbook.xml': '<workbook/>' })), refused(/Not a PDF/));
 });
 test('a row stays on its line whatever its cells are made of', async () => {
   const cell = (inside: string) => `<w:tc>${inside}</w:tc>`, br = '<w:p><w:r><w:t>8:00</w:t><w:br/><w:t>9:00</w:t></w:r></w:p>';
@@ -114,6 +126,13 @@ test('ten scanned pages are all drawn, and what was typed into a form is too', {
   const look = stream(Buffer.from('0 0 400 240 re f'), '/Type /XObject /Subtype /Form /BBox [0 0 400 240]');
   const form = await pages(pdf('', { page: '/Annots [5 0 R]', catalog: '/AcroForm << /Fields [5 0 R] >>', extra: [field, look] }));
   assert.ok(middle(form.pages[0]!)! < 100, `the field is ${middle(form.pages[0]!)}`);
+});
+test('a page with a picture there was no memory for is not taken for a whole one', { timeout: 60000 }, async () => {
+  // The eighth does not fit any more, and a little more is asked for and given after it.
+  const extra = [[5100, 3800], [5100, 3800], [2592, 1944], [1600, 1200], [1600, 1200], [2480, 3508], [4000, 3000], [4600, 4000], [4000, 3000]].map(([width, height]) => scan(width, height));
+  const album = (count: number) => pdf(extra.slice(0, count).map((_, i) => `q 595 0 0 80 0 ${i * 85} cm /I${i} Do Q`).join('\n'), { extra, resources: `/XObject << ${extra.map((_, i) => `/I${i} ${5 + i} 0 R`).join(' ')} >>` });
+  assert.ok((await pages(album(3))).pages[0]);
+  assert.deepEqual((await pages(album(9))).pages, [null]);
 });
 test('a page is drawn at the same size however large it says it is, and one with no width not at all', async () => {
   const huge = Buffer.from((await pages(pdf(notice, { box: '0 0 9000000 9000000' }))).pages[0]!.picture);
@@ -164,7 +183,10 @@ test('the pages of a PDF are read one after another and put together', async () 
     assert.ok(sent.length === 3 && sent.every(page => pictureType(page) === 'image/png'));
   }
   const long = reading(...Array(MAX_PAGES).fill('слова'));
-  assert.match(String(await long.model.read(pdf(notice, { pages: 24 }), yes)), /\n\n\[Прочитаны только первые 10 страниц из 24\]$/);
+  const more = '[Прочитаны только первые 10 страниц из 24]';
+  assert.ok(String(await long.model.read(pdf(notice, { pages: 24 }), yes)).endsWith(`слова\n\n${more}`));
+  // Nobody knows whether the others have no words either.
+  assert.equal(await reading(...Array(MAX_PAGES).fill('')).model.read(pdf(notice, { pages: 24 }), yes), more);
   assert.equal(long.sent.length, MAX_PAGES);
 });
 test('what was read is not lost with a page that fails, unless nobody answers', async () => {

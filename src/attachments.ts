@@ -98,12 +98,13 @@ export class DocumentModel implements AttachmentModel {
         failure ??= e; hung = late(e) ? hung + 1 : 0; said.push(undefined);
       }
     }
+    const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
     if (!said.some(Boolean)) {
       if (failure) throw failure;
-      return said.includes(undefined) ? undefined : '';
+      return said.includes(undefined) ? undefined : more;
     }
-    const text = said.map(text => text ?? '[Эту страницу не удалось прочитать]').filter(Boolean).join('\n\n');
-    const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}${content.total > said.length ? `\n\n[Прочитаны только первые ${said.length} страниц из ${content.total}]` : ''}`;
+    const text = [...said.map(text => text ?? '[Эту страницу не удалось прочитать]'), more].filter(Boolean).join('\n\n');
+    const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}`;
     if (failure) throw new PartlyRead(whole, failure);
     return whole;
   }
