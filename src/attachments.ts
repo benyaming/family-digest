@@ -83,31 +83,35 @@ export class DocumentModel implements AttachmentModel {
   /** What was made out so far of the documents that are to be tried again. The pages that fail may not be the same each time. */
   private kept = new Map<string, (string | undefined)[]>();
   constructor(private model: Pick<PictureModel, 'readPage'>) {}
+  private keep(id: string, said: (string | undefined)[]) {
+    this.kept.set(id, said);
+    if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
+  }
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
     if ('text' in content) return new Unasked(content.text);
     if (!content.pages.some(Boolean)) return new Unasked();
-    const said: (string | undefined)[] = [];
+    const id = createHash('sha256').update(file).digest('hex'), said = this.kept.get(id) ?? content.pages.map(() => undefined);
+    this.kept.delete(id);
     let answered = false, hung = 0, failure: unknown;
-    for (const page of content.pages) {
+    for (const [i, page] of content.pages.entries()) {
       if (!wanted()) return;
       // A model that let two pages in a row wait in vain is not asked about the rest.
-      if (!page || hung === 2) { said.push(undefined); continue; }
+      if (!page || hung === 2) continue;
       try {
         const text = await this.model.readPage(Buffer.from(page.picture), page.words);
         // Letters in a font that is not in the file are not drawn, so the page looks empty. A number alone is that of the page.
-        said.push(text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : undefined);
+        // Every page is asked about again, which shows that the model is there, but what it said once is not lost.
+        said[i] ||= text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : said[i];
         answered = true; hung = 0;
       } catch (e) {
+        failure ??= e; hung = late(e) ? hung + 1 : 0;
+        this.keep(id, said);
         if (away(e) || (late(e) && !answered)) throw e;
-        failure ??= e; hung = late(e) ? hung + 1 : 0; said.push(undefined);
       }
     }
-    const id = createHash('sha256').update(file).digest('hex'), before = this.kept.get(id) ?? [];
-    said.forEach((text, i) => { said[i] = text ?? before[i]; });
-    this.kept.delete(id);
-    if (failure) this.kept.set(id, said);
-    if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
+    if (failure && !answered) throw failure;
+    if (!failure || !said.includes(undefined)) this.kept.delete(id);
     const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
     if (!said.some(Boolean)) {
       if (failure) throw failure;

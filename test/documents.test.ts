@@ -67,6 +67,9 @@ test('merged cells keep the others under their own days', async () => {
     row(cell(long, '<w:gridSpan w:val="4"/>')),
   ].join('')}</w:tbl>`;
   assert.equal(await text(word(whole)), `Час | Вс | Пн | Вт\n8:00 | Экскурсия | Экскурсия | Бассейн\n9:00 | (как выше) | (как выше) | Счёт\n |  |  | Хор\n${long} |  |  |`);
+  // How cells were merged before a tracked change is no more.
+  const once = '<w:tcPrChange w:id="1"><w:tcPr><w:gridSpan w:val="2"/></w:tcPr></w:tcPrChange>', before = '<w:trPrChange w:id="2"><w:trPr><w:gridBefore w:val="1"/></w:trPr></w:trPrChange>';
+  assert.equal(await text(word(`<w:tbl>${row(cell('Бассейн', once) + cell('Экскурсия'), before)}</w:tbl>`)), 'Бассейн | Экскурсия');
   // A table in a cell has rows of its own, and a cell without a table none.
   assert.equal(await text(word(`<w:tbl>${row(cell('А') + `<w:tc><w:tbl>${row(cell('б') + cell('в'))}${row(cell('г'))}</w:tbl>${p()}</w:tc>` + cell('Д'))}</w:tbl></w:tc>${p('После')}`)), 'А | б | в г | Д\nПосле');
 });
@@ -273,6 +276,14 @@ test('a page made out once is kept, whichever fails later, and the model is know
   await tick(now + 60 * minute); assert.equal(of('pdf').state, 'waiting');
   await tick(now + 120 * minute);
   assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nзавтра`); env.store.close();
+  // A page read before nobody answered any more is kept, and is not lost to a photo seen in it later.
+  const cut = reading('один', away, '', 'два', 'три');
+  await assert.rejects(cut.model.read(three, yes), ModelUnavailable);
+  assert.equal(await cut.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
+  // Nothing new was said, so nothing shows that the model is back.
+  const useless = reading('один', bad, bad, bad, bad, bad);
+  await assert.rejects(useless.model.read(three, yes), PartlyRead);
+  await assert.rejects(useless.model.read(three, yes), (e: unknown) => e === bad);
   // When every page came at one time or another, nothing is missing.
   const parts = reading('один', bad, 'три', 'другой', bad, 'раз', bad, 'два', 'три');
   await assert.rejects(parts.model.read(three, yes), PartlyRead);

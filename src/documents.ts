@@ -49,8 +49,8 @@ function unzip(archive: Buffer, name: string): Buffer | undefined {
 }
 /** The marks of the fonts Word draws them with, by their numbers there. */
 const MARKS: Record<string, string> = { fc: '✓', fb: '✗', fe: '☑', fd: '☒', a8: '☐', '6f': '☐', '71': '☐' };
-/** A copy for older programs of what stands before it, what was moved away from here, and how words looked before they were changed. */
-const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
+/** A copy for older programs of what stands before it, what was moved away from here, and how words, cells and rows were before they were changed. */
+const skipped = (name?: string) => !!name && /^(?:mc:Fallback|w:moveFrom|w:\w+PrChange)$/.test(name);
 /**
  * What a Word document says anywhere but in its own words. A notice may be a picture put under a
  * greeting. Pictures, diagrams, charts and whole files lie in other parts of the archive, and are
@@ -60,15 +60,15 @@ const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
 const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
-  let text = '', skipped = 0, struck = false;
+  let text = '', skip = 0, struck = false;
   // The rows being read, and the cells, with what stands before each: a cell may hold a table.
   const rows: string[][] = [], cells: { before: string; columns: number }[] = [];
   // Whatever would end a line, inside a cell stays on the line of its row.
   const end = () => cells.length ? ' ' : '\n';
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
-    if (open && SKIPPED.includes(open)) { if (!all.endsWith('/>')) skipped++; continue; }
-    if (close && SKIPPED.includes(close)) { skipped--; continue; }
-    if (skipped > 0) continue;
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
+    if (skipped(open)) { if (!all.endsWith('/>')) skip++; continue; }
+    if (skipped(close)) { skip--; continue; }
+    if (skip > 0) continue;
     if (words !== undefined) { text += struck ? '' : words; continue; }
     // Word has no more than 63 columns.
     const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
