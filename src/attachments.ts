@@ -240,9 +240,9 @@ export class AttachmentReader {
   private stopped = false;
   /** While the model is away, when to ask again, and how often it was asked in vain. */
   private pause = { until: 0, count: 0 };
-  /** How often the model has answered. For each attachment, how often it had when it last failed on it, the failures that count, and the useless answers. */
+  /** How often the model has answered. For each attachment, how often it had when it last failed on it, the failures that count, the useless answers, and what was read of it all the same. */
   private answers = 0;
-  private faults = new Map<string, { answers: number; count: number; useless: number }>();
+  private faults = new Map<string, { answers: number; count: number; useless: number; text?: string }>();
   private told: string | null = null;
   constructor(private service: FamilyService, readonly kind: 'image' | 'audio' | 'document', private model: AttachmentModel, private log?: Pick<Logger, 'warn'>, private download = downloadAttachment) {}
   stop() { this.stopped = true; }
@@ -302,13 +302,12 @@ export class AttachmentReader {
       const partly = e instanceof PartlyRead;
       if (partly) this.answered();
       const useless = !partly && !late(e) && !(e instanceof ModelUnavailable);
-      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0 }, own = partly || (!away(e) && this.answers > before.answers);
-      const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless };
+      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0, text: undefined }, own = partly || (!away(e) && this.answers > before.answers);
+      const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless, text: partly ? e.text : before.text };
       this.faults.set(id, fault);
-      // What was read of a document is kept once the rest of it has failed three times.
-      if (partly && fault.count === 3) return end('read', e.text);
       // A useless answer may be paid for like any other, so twelve are the end, most of a day after the first.
-      if (fault.count === 3 || fault.useless === 12) return giveUp(e);
+      // What was read of a document by then is kept.
+      if (fault.count === 3 || fault.useless === 12) return fault.text ? end('read', fault.text) : giveUp(e);
       if (own) return later();
       // Only our own words here too. The next one asked about is another, in case only this one
       // brings the model down. It is not put off for as long as a bad one: the model may be back

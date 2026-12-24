@@ -255,6 +255,15 @@ test('Word files say nothing about a model that refuses everything, and cost no 
     assert.equal(of('pdf').state, 'waiting'); assert.ok(error()); env.store.close();
   }
 });
+test('what was read of a document is kept too when the model hangs at the last attempt', async () => {
+  const answers: (string | Error)[] = ['один', bad, 'три', 'один', bad, 'три', 'другой', timeout];
+  const { env, add, of, tick } = shelf({ pdf: three, other: pdf(notice) }, async () => { const answer = answers.shift()!; if (answer instanceof Error) throw answer; return answer; });
+  add('pdf', now); await tick(now); await tick(now + 10 * minute);
+  add('other', now + 11 * minute); await tick(now + 11 * minute); assert.equal(of('other').state, 'read');
+  await tick(now + 40 * minute);
+  assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nтри`);
+  assert.equal(answers.length, 0); env.store.close();
+});
 test('a page made out once is kept, whichever fails later, and the model is known to be back', async () => {
   // The second page never comes, and the third not the last time. Before that nobody answers.
   const answers: (string | Error)[] = [away, 'один', timeout, 'завтра', 'один', bad, 'завтра', 'один', timeout, timeout];
