@@ -71,7 +71,7 @@ test('an empty Word document has no words, and what is missing of one with pictu
   await assert.rejects(unpackDocument(word(picture)), refused(/only pictures/));
   assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки, сноски и вставки в документе не прочитаны]');
   for (const part of ['<w:drawing><dgm:relIds xmlns:r="x" r:dm="rId4"/></w:drawing>', '<w:drawing><c:chart r:id="rId5"/></w:drawing>', '<w:object><o:OLEObject Type="Embed" r:id="rId6"/></w:object>', '<w:pict><v:imagedata r:id="rId7" o:title=""/></w:pict>',
-    '<w:drawing><wps:spPr><a:blipFill><a:blip r:embed="rId8"/></a:blipFill></wps:spPr></w:drawing>', '<w:footnoteReference w:id="2"/>', '<w:endnoteReference w:id="2"/>', '<w:pict><v:shape><v:textpath string="Сбор в 8:00"/></v:shape></w:pict>', '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>', '<w:altChunk r:id="rId9"/>']) {
+    '<w:drawing><wps:spPr><a:blipFill><a:blip r:embed="rId8"/></a:blipFill></wps:spPr></w:drawing>', '<w:footnoteReference w:id="2"/>', '<w:endnoteReference w:id="2"/>', '<w:commentReference w:id="2"/>', '<w:pict><v:shape><v:textpath string="Сбор в 8:00"/></v:shape></w:pict>', '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>', '<w:altChunk r:id="rId9"/>']) {
     const holder = `<w:p><w:r>${part}</w:r></w:p>`;
     assert.match(await text(word(p('Расписание:') + holder)), /^Расписание:\n+\[Картинки, сноски и вставки/, part);
     await assert.rejects(unpackDocument(word(holder)), refused(/only pictures/), part);
@@ -91,6 +91,10 @@ test('the words of a Word file are found under whatever name it gives', async ()
 test('a row stays on its line whatever its cells are made of', async () => {
   const cell = (inside: string) => `<w:tc>${inside}</w:tc>`, br = '<w:p><w:r><w:t>8:00</w:t><w:br/><w:t>9:00</w:t></w:r></w:p>';
   assert.equal(await text(word(`<w:tbl><w:tr>${cell(p('Пн') + p('утро'))}${cell(br)}${cell(table(['а', 'б'], ['в', 'г']) + p())}</w:tr></w:tbl>${p('После')}`)), 'Пн утро | 8:00 9:00 | а | б в | г\nПосле');
+});
+test('ticks and crosses are kept, and a sign nobody knows leaves a mark', async () => {
+  const sign = (font: string, char: string) => `<w:r><w:sym w:font="${font}" w:char="${char}"/></w:r>`, run = (words: string) => `<w:r><w:t xml:space="preserve">${words}</w:t></w:r>`;
+  assert.equal(await text(word(`<w:p>${sign('Wingdings', 'F0FC')}${run(' Вс ')}${sign('Wingdings', 'F0FB')}${run(' Пн ')}${sign('Wingdings', '00A8')}${run(' Вт ')}${sign('Webdings', 'F0FC')}</w:p>`)), '✓ Вс ✗ Пн ☐ Вт [?]');
 });
 test('a text box stands apart from the words it was drawn beside', async () => {
   const box = (before: string) => `<w:p>${before}<w:r><w:pict><w:txbxContent>${p('12 января')}</w:txbxContent></w:pict></w:r><w:r><w:t>двор</w:t></w:r></w:p>`;
@@ -183,11 +187,11 @@ test('the pages of a PDF are read one after another and put together', async () 
     [['один', undefined, ''], `${PAGES}\nодин\n\n${LOST}`],
     [['', '', ''], ''], [['', undefined, ''], undefined], [[undefined, undefined, undefined], undefined],
     // The file has words where the model sees none.
-    [['', '', ''], undefined, notice], [['', 'два', ''], `${PAGES}\n${LOST}\n\nдва\n\n${LOST}`, notice],
+    [['', '', ''], undefined, notice], [['', '', ''], undefined, 'BT /F1 40 Tf 50 700 Td (15.2 08:30) Tj ET'], [['', 'два', ''], `${PAGES}\n${LOST}\n\nдва\n\n${LOST}`, notice],
   ] as [(string | undefined)[], string | undefined, string?][]) {
     const { model, sent, words } = reading(...answers);
     assert.equal(await model.read(pdf(drawn ?? number, { pages: 3 }), yes), said);
-    assert.deepEqual(words, Array(3).fill(drawn ? 'Trip on Monday' : '1'));
+    assert.deepEqual(words, Array(3).fill(drawn === notice ? 'Trip on Monday' : drawn ? '15.2 08:30' : '1'));
     assert.ok(sent.length === 3 && sent.every(page => pictureType(page) === 'image/png'));
   }
   const long = reading(...Array(MAX_PAGES).fill('слова'));
@@ -237,6 +241,20 @@ test('Word files say nothing about a model that refuses everything, and cost no 
     for (const name of ['a', 'b', 'c', 'd'] as const) { add(name, at += 30 * minute); await tick(at); await tick(at += 6 * minute); assert.equal(of(name).state, 'read'); }
     assert.equal(of('pdf').state, 'waiting'); assert.ok(error()); env.store.close();
   }
+});
+test('a page made out once is kept, whichever fails later, and the model is known to be back', async () => {
+  // The second page never comes, and the third not the last time. Before that nobody answers.
+  const answers: (string | Error)[] = [away, 'один', timeout, 'завтра', 'один', bad, 'завтра', 'один', timeout, timeout];
+  const { env, add, of, tick, error } = shelf({ pdf: three }, async () => { const answer = answers.shift()!; if (answer instanceof Error) throw answer; return answer; });
+  add('pdf', now); await tick(now); assert.ok(error());
+  await tick(now + 20 * minute); assert.equal(error(), null);
+  await tick(now + 60 * minute); assert.equal(of('pdf').state, 'waiting');
+  await tick(now + 120 * minute);
+  assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nзавтра`); env.store.close();
+  // When every page came at one time or another, nothing is missing.
+  const parts = reading('один', bad, 'три', bad, 'два', 'три');
+  await assert.rejects(parts.model.read(three, yes), PartlyRead);
+  assert.equal(await parts.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
 });
 test('a document with a page that keeps failing is tried three times, and the rest of it kept', async () => {
   let asked = 0;

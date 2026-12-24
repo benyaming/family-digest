@@ -47,6 +47,8 @@ function unzip(archive: Buffer, name: string): Buffer | undefined {
     return method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: MAX_WORD_BYTES });
   }
 }
+/** The marks of the fonts Word draws them with, by their numbers there. */
+const MARKS: Record<string, string> = { fc: '✓', fb: '✗', fe: '☑', fd: '☒', a8: '☐', '6f': '☐', '71': '☐' };
 /** A copy for older programs of what stands before it, what was moved away from here, and how words looked before they were changed. */
 const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
 /**
@@ -55,18 +57,19 @@ const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
  * all named by an attribute of the same family, as links, headers and footers are, which do not
  * count. Notes are named by number; formulas and decorative lettering have words of their own kind.
  */
-const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|v:textpath|m:t)[ >]/i;
+const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
   let text = '', cells = 0, skipped = 0, struck = false;
   // Whatever would end a line, inside a cell stays on the line of its row.
   const end = () => cells ? ' ' : '\n';
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
     if (open && SKIPPED.includes(open)) { if (!all.endsWith('/>')) skipped++; continue; }
     if (close && SKIPPED.includes(close)) { skipped--; continue; }
     if (skipped > 0) continue;
     if (words !== undefined) text += struck ? '' : words;
     else if (tag?.endsWith('strike')) struck = !/"(?:0|false|off)"/.test(all);
+    else if (tag === 'sym') text += struck ? '' : /"Wingdings"/.test(all) && MARKS[/w:char="(?:F0|00)?(..)"/i.exec(all)?.[1]?.toLowerCase() ?? ''] || '[?]';
     else if (tag) text += tag === 'tab' ? '\t' : tag === 'noBreakHyphen' ? '-' : end();
     else if (open === 'w:r') struck = false;
     else if (open === 'w:tc') cells++;

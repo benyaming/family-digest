@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { downloadContentFromMessage, normalizeMessageContent, type proto } from '@whiskeysockets/baileys';
 import { OggOpusDecoder } from 'ogg-opus-decoder';
 import type { Logger } from 'pino';
@@ -79,6 +80,8 @@ export class PictureModel implements AttachmentModel {
  * and what was pasted in as a picture is missing. From the picture alone 15.2 was read as 5.2.
  */
 export class DocumentModel implements AttachmentModel {
+  /** What was made out of the last document so far. The pages that fail may not be the same each time. */
+  private last: { file: string; said: (string | undefined)[] } = { file: '', said: [] };
   constructor(private model: Pick<PictureModel, 'readPage'>) {}
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
@@ -92,14 +95,17 @@ export class DocumentModel implements AttachmentModel {
       if (!page || hung === 2) { said.push(undefined); continue; }
       try {
         const text = await this.model.readPage(Buffer.from(page.picture), page.words);
-        // Letters in a font that is not in the file are not drawn, so the page looks empty.
-        said.push(text || !/\p{L}{2}/u.test(page.words) ? text : undefined);
+        // Letters in a font that is not in the file are not drawn, so the page looks empty. A number alone is that of the page.
+        said.push(text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : undefined);
         answered = true; hung = 0;
       } catch (e) {
         if (away(e) || (late(e) && !answered)) throw e;
         failure ??= e; hung = late(e) ? hung + 1 : 0; said.push(undefined);
       }
     }
+    const id = createHash('sha256').update(file).digest('hex'), before = this.last.file === id ? this.last.said : [];
+    said.forEach((text, i) => { said[i] = text ?? before[i]; });
+    this.last = failure ? { file: id, said } : { file: '', said: [] };
     const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
     if (!said.some(Boolean)) {
       if (failure) throw failure;
@@ -107,7 +113,7 @@ export class DocumentModel implements AttachmentModel {
     }
     const text = [...said.map(text => text ?? '[Эту страницу не удалось прочитать]'), more].filter(Boolean).join('\n\n');
     const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}`;
-    if (failure) throw new PartlyRead(whole, failure);
+    if (failure && said.includes(undefined)) throw new PartlyRead(whole, failure);
     return whole;
   }
 }
@@ -257,6 +263,11 @@ export class AttachmentReader {
     this.told = error;
     this.service.store.set(`attachments:${this.kind}:error`, error);
   }
+  private answered() {
+    this.pause = { until: 0, count: 0 };
+    this.answers++;
+    this.trouble(null);
+  }
   private async read({ id, chatId, source, attempts }: { id: string; chatId: string; source: string; attempts: number }, clock: () => number) {
     const { store } = this.service;
     const later = (most = 60) => store.retryAttachment(id, attempts + 1, clock() + Math.min(most, 2 ** attempts) * MINUTE);
@@ -279,18 +290,16 @@ export class AttachmentReader {
     try {
       const answer = await this.model.read(file, wanted), unasked = answer instanceof Unasked, text = unasked ? answer.text : answer;
       if (!wanted()) return;
-      if (!unasked) {
-        this.pause = { until: 0, count: 0 };
-        this.answers++;
-        this.trouble(null);
-      }
+      if (!unasked) this.answered();
       if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
       if (e instanceof AttachmentRefused) return giveUp(e);
       // A model that is wrongly set up, or hangs, fails on everything. So a failure speaks against
       // an attachment only when the model has answered since it last failed on the same one, and
       // a model that cannot be reached at all never does.
-      const partly = e instanceof PartlyRead, useless = !partly && !late(e) && !(e instanceof ModelUnavailable);
+      const partly = e instanceof PartlyRead;
+      if (partly) this.answered();
+      const useless = !partly && !late(e) && !(e instanceof ModelUnavailable);
       const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0 }, own = partly || (!away(e) && this.answers > before.answers);
       const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless };
       this.faults.set(id, fault);
