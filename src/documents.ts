@@ -1,4 +1,5 @@
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { fork } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { crc32, deflateSync, inflateRawSync } from 'node:zlib';
 import { AttachmentRefused } from './types.js';
 
@@ -16,21 +17,26 @@ const TASK = 'unpack a document';
 
 /**
  * Opens a document away from everything else the service does: whoever is in a group can send one
- * that takes hours or gigabytes to draw, and only a thread of its own can be stopped halfway.
+ * that takes hours or gigabytes to draw. A thread that runs out of memory may take the whole
+ * service with it, so this is a process of its own, which is given none of the service's keys.
  */
 export async function unpackDocument(file: Buffer, patience = 60000): Promise<Content> {
-  const worker = new Worker(new URL(import.meta.url), { workerData: { task: TASK, file }, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+  const opener = fork(fileURLToPath(import.meta.url), [TASK], {
+    execArgv: [...process.execArgv.filter(flag => !flag.startsWith('--env-file')), '--max-old-space-size=256'],
+    env: {}, serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
   let timer: NodeJS.Timeout | undefined;
   try {
     const { content, refused } = await new Promise<{ content?: Content; refused?: string }>((resolve, reject) => {
       timer = setTimeout(() => reject(new AttachmentRefused('The document takes too long to open')), patience);
-      worker.once('message', resolve);
-      worker.once('error', e => reject(new AttachmentRefused('The document cannot be opened', { cause: e })));
-      worker.once('exit', () => reject(new AttachmentRefused('The document cannot be opened')));
+      opener.once('message', answer => resolve(answer as { content?: Content; refused?: string }));
+      opener.on('error', e => reject(new AttachmentRefused('The document cannot be opened', { cause: e })));
+      opener.once('close', () => reject(new AttachmentRefused('The document cannot be opened')));
+      opener.send(file);
     });
     if (!content) throw new AttachmentRefused(refused);
     return content;
-  } finally { clearTimeout(timer); await worker.terminate(); }
+  } finally { clearTimeout(timer); opener.kill('SIGKILL'); }
 }
 
 /** A file out of a ZIP archive, by the list at its end. */
@@ -60,15 +66,26 @@ const skipped = (name?: string) => !!name && /^(?:mc:Fallback|w:moveFrom|w:\w+Pr
 const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
-  let text = '', skip = 0, struck = false;
+  let text = '', skip = 0, struck = false, size = 0;
   // The rows being read, and the cells, with what stands before each: a cell may hold a table.
   const rows: string[][] = [], cells: { before: string; columns: number }[] = [];
   // Whatever would end a line, inside a cell stays on the line of its row.
   const end = () => cells.length ? ' ' : '\n';
+  const endCell = () => {
+    const cell = cells.pop();
+    if (!cell) return;
+    // What stands across several days is said under each, or those after it would move to other days.
+    const said = text.trim(), again = said.length > 200 ? '' : said;
+    rows.at(-1)?.push(said, ...Array<string>(Math.max(0, cell.columns - 1)).fill(again));
+    size += cell.columns * (again.length + 1); text = cell.before;
+  };
+  const endRow = () => { text += (rows.pop() ?? []).join(' | ') + end(); };
   for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
     if (skipped(open)) { if (!all.endsWith('/>')) skip++; continue; }
     if (skipped(close)) { skip--; continue; }
     if (skip > 0) continue;
+    // A small file can say one thing millions of times. This is well past what is kept of it.
+    if ((size += 1 + (words?.length ?? 0)) > 10 * MAX_WORD_CHARACTERS) break;
     if (words !== undefined) { text += struck ? '' : words; continue; }
     // Word has no more than 63 columns.
     const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
@@ -81,27 +98,22 @@ function wordText(xml: string) {
       // A text box hangs in the middle of the paragraph it was drawn beside.
       case 'w:txbxContent': text += /\S$/.test(text) ? end() : ''; break;
       case 'w:tr': rows.push([]); break;
-      case 'gridBefore': row?.push(...Array<string>(columns).fill('')); break;
+      case 'gridBefore': row?.push(...Array<string>(columns).fill('')); size += columns; break;
       case 'w:tc': cells.push({ before: text, columns: 1 }); text = ''; break;
       case 'gridSpan': if (cell) cell.columns = columns; break;
       case 'vMerge': if (!all.includes('"restart"')) text += '(как выше)'; break;
-      case '/w:tc': {
-        if (!cell) break;
-        // What stands across several days is said under each, or those after it would move to other days.
-        const said = text.trim();
-        row?.push(said, ...Array<string>(Math.max(0, cell.columns - 1)).fill(said.length > 200 ? '' : said));
-        text = cell.before; cells.pop(); break;
-      }
-      case '/w:tr': text += (rows.pop() ?? []).join(' | ') + end(); break;
+      case '/w:tc': endCell(); break;
+      case '/w:tr': endRow(); break;
       default: text += end();
     }
   }
+  while (cells.length || rows.length) if (cells.length < rows.length) endRow(); else endCell();
   const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
   text = text.replace(/&(?:#x([\da-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {
     const code = hex ? parseInt(hex, 16) : Number(dec);
     return name ? entities[name.toLowerCase()]! : code <= 0x10ffff ? String.fromCodePoint(code) : all;
   }).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return text.length > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS)}\n[Прочитано только начало документа]` : text;
+  return Math.max(text.length, size / 10) > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS)}\n[Прочитано только начало документа]` : text;
 }
 /** Red, green, blue and an unused byte for each dot, as a PNG file. */
 function png(width: number, height: number, dots: Uint8Array) {
@@ -162,4 +174,4 @@ async function open(file: Buffer): Promise<{ content: Content } | { refused: str
   if (!ELSEWHERE.test(source)) return { content: { text } };
   return text ? { content: { text: `${text}\n[Картинки, сноски и вставки в документе не прочитаны]` } } : { refused: 'The document holds only pictures or other parts that are not read' };
 }
-if (!isMainThread && workerData?.task === TASK) parentPort!.postMessage(await open(Buffer.from(workerData.file)));
+if (process.send && process.argv[2] === TASK) process.on('message', async file => { process.send!(await open(Buffer.from(file as Uint8Array))); });

@@ -178,6 +178,16 @@ test('a document that takes gigabytes or hours is stopped, and nothing else wait
     assert.ok(turns > 10, `${turns} turns in a second`);
   } finally { clearInterval(watch); }
 });
+test('a small Word file that says one thing millions of times is read from its beginning', { timeout: 60000 }, async () => {
+  const cells = (count: number, inside: string) => `<w:tr>${`<w:tc><w:gridSpan w:val="63"/>${p(inside)}</w:tc>`.repeat(count)}</w:tr>`;
+  for (const [body, start] of [[cells(25000, 'a'.repeat(200)), 'aaa'], [cells(30000, 'ש'.repeat(200)), 'ששש'], [`${p('Сбор')}<w:tr>${'<w:gridBefore w:val="63"/>'.repeat(400000)}</w:tr>`, 'Сбор'], [`${p('Сбор')}${'<w:tr><w:tc>'.repeat(400000)}`, 'Сбор']] as const) {
+    const said = await text(word(body));
+    assert.ok(said.startsWith(start) && said.length < 41000 && said.endsWith('\n[Прочитано только начало документа]'), said.slice(-50));
+  }
+  // What was open when the file broke off is not lost.
+  assert.equal(await text(word(`<w:tr><w:tc>${p('Вс')}</w:tc><w:tc><w:tr><w:tc>${p('Пн')}</w:tc><w:tc>${p('Вт')}`)), 'Вс | Пн | Вт');
+  assert.equal(await text(word(p('Сбор'))), 'Сбор');
+});
 test('a file that is damaged or something else is refused', { timeout: 60000 }, async () => {
   const good = pdf(notice), docx = word(p('слова'));
   for (const [name, file, reason] of [
