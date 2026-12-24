@@ -60,24 +60,41 @@ const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
 const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
-  let text = '', cells = 0, skipped = 0, struck = false;
+  let text = '', skipped = 0, struck = false;
+  // The rows being read, and the cells, with what stands before each: a cell may hold a table.
+  const rows: string[][] = [], cells: { before: string; columns: number }[] = [];
   // Whatever would end a line, inside a cell stays on the line of its row.
-  const end = () => cells ? ' ' : '\n';
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
+  const end = () => cells.length ? ' ' : '\n';
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:rPrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:rPrChange)(?: [^<>]*)?>/g)) {
     if (open && SKIPPED.includes(open)) { if (!all.endsWith('/>')) skipped++; continue; }
     if (close && SKIPPED.includes(close)) { skipped--; continue; }
     if (skipped > 0) continue;
-    if (words !== undefined) text += struck ? '' : words;
-    else if (tag?.endsWith('strike')) struck = !/"(?:0|false|off)"/.test(all);
-    else if (tag === 'sym') text += struck ? '' : /"Wingdings"/.test(all) && MARKS[/w:char="(?:F0|00)?(..)"/i.exec(all)?.[1]?.toLowerCase() ?? ''] || '[?]';
-    else if (tag) text += tag === 'tab' ? '\t' : tag === 'noBreakHyphen' ? '-' : end();
-    else if (open === 'w:r') struck = false;
-    else if (open === 'w:tc') cells++;
-    // A text box hangs in the middle of the paragraph it was drawn beside.
-    else if (open) text += /\S$/.test(text) ? end() : '';
-    else if (close === 'w:tc') { cells--; text = `${text.replace(/ +$/, '')} | `; }
-    else if (close === 'w:tr') text = text.replace(/ \| $/, '') + end();
-    else text += end();
+    if (words !== undefined) { text += struck ? '' : words; continue; }
+    // Word has no more than 63 columns.
+    const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
+    switch (tag ?? open ?? `/${close}`) {
+      case 'strike': case 'dstrike': struck = !/"(?:0|false|off)"/.test(all); break;
+      case 'w:r': struck = false; break;
+      case 'tab': text += '\t'; break;
+      case 'noBreakHyphen': text += '-'; break;
+      case 'sym': text += struck ? '' : /"Wingdings"/.test(all) && MARKS[/w:char="(?:F0|00)?(..)"/i.exec(all)?.[1]?.toLowerCase() ?? ''] || '[?]'; break;
+      // A text box hangs in the middle of the paragraph it was drawn beside.
+      case 'w:txbxContent': text += /\S$/.test(text) ? end() : ''; break;
+      case 'w:tr': rows.push([]); break;
+      case 'gridBefore': row?.push(...Array<string>(columns).fill('')); break;
+      case 'w:tc': cells.push({ before: text, columns: 1 }); text = ''; break;
+      case 'gridSpan': if (cell) cell.columns = columns; break;
+      case 'vMerge': if (!all.includes('"restart"')) text += '(как выше)'; break;
+      case '/w:tc': {
+        if (!cell) break;
+        // What stands across several days is said under each, or those after it would move to other days.
+        const said = text.trim();
+        row?.push(said, ...Array<string>(Math.max(0, cell.columns - 1)).fill(said.length > 200 ? '' : said));
+        text = cell.before; cells.pop(); break;
+      }
+      case '/w:tr': text += (rows.pop() ?? []).join(' | ') + end(); break;
+      default: text += end();
+    }
   }
   const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
   text = text.replace(/&(?:#x([\da-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {

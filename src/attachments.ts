@@ -80,8 +80,8 @@ export class PictureModel implements AttachmentModel {
  * and what was pasted in as a picture is missing. From the picture alone 15.2 was read as 5.2.
  */
 export class DocumentModel implements AttachmentModel {
-  /** What was made out of the last document so far. The pages that fail may not be the same each time. */
-  private last: { file: string; said: (string | undefined)[] } = { file: '', said: [] };
+  /** What was made out so far of the documents that are to be tried again. The pages that fail may not be the same each time. */
+  private kept = new Map<string, (string | undefined)[]>();
   constructor(private model: Pick<PictureModel, 'readPage'>) {}
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
@@ -103,9 +103,11 @@ export class DocumentModel implements AttachmentModel {
         failure ??= e; hung = late(e) ? hung + 1 : 0; said.push(undefined);
       }
     }
-    const id = createHash('sha256').update(file).digest('hex'), before = this.last.file === id ? this.last.said : [];
+    const id = createHash('sha256').update(file).digest('hex'), before = this.kept.get(id) ?? [];
     said.forEach((text, i) => { said[i] = text ?? before[i]; });
-    this.last = failure ? { file: id, said } : { file: '', said: [] };
+    this.kept.delete(id);
+    if (failure) this.kept.set(id, said);
+    if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
     const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
     if (!said.some(Boolean)) {
       if (failure) throw failure;

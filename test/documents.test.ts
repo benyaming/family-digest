@@ -55,7 +55,20 @@ test('the words of a Word document are read in order, a table row by row', async
   for (const packed of [true, false]) assert.equal(await text(word(body, packed)), 'יום שלישי 22.12\n\nСбор в 8:00 & אБ <школа>\nДень | Кружок\nПн | Шахматы\nКонец');
 });
 test('a timetable keeps its rows when their first cells are empty', async () => {
-  assert.equal(await text(word(table(['Пн', '8:00', 'Чтение'], ['', '9:00', 'Счёт'], ['', '', ''], ['Вт', '8:00', '']))), 'Пн | 8:00 | Чтение\n | 9:00 | Счёт\n | |\nВт | 8:00 |');
+  assert.equal(await text(word(table(['Пн', '8:00', 'Чтение'], ['', '9:00', 'Счёт'], ['', '', ''], ['Вт', '8:00', '']))), 'Пн | 8:00 | Чтение\n | 9:00 | Счёт\n |  |\nВт | 8:00 |');
+});
+test('merged cells keep the others under their own days', async () => {
+  const cell = (inside: string, properties = '') => `<w:tc><w:tcPr><w:tcW w:w="0"/>${properties}</w:tcPr>${p(inside)}</w:tc>`, row = (cells: string, properties = '') => `<w:tr w:rsidR="1"><w:trPr>${properties}</w:trPr>${cells}</w:tr>`;
+  const long = 'а'.repeat(300), whole = `<w:tbl>${[
+    row(cell('Час') + cell('Вс') + cell('Пн') + cell('Вт')),
+    row(cell('8:00') + cell('Экскурсия', '<w:gridSpan w:val="2"/><w:vMerge w:val="restart"/>') + cell('Бассейн')),
+    row(cell('9:00') + cell('', '<w:gridSpan w:val="2"/><w:vMerge/>') + cell('Счёт')),
+    row(cell('Хор'), '<w:gridBefore w:val="3"/>'),
+    row(cell(long, '<w:gridSpan w:val="4"/>')),
+  ].join('')}</w:tbl>`;
+  assert.equal(await text(word(whole)), `Час | Вс | Пн | Вт\n8:00 | Экскурсия | Экскурсия | Бассейн\n9:00 | (как выше) | (как выше) | Счёт\n |  |  | Хор\n${long} |  |  |`);
+  // A table in a cell has rows of its own, and a cell without a table none.
+  assert.equal(await text(word(`<w:tbl>${row(cell('А') + `<w:tc><w:tbl>${row(cell('б') + cell('в'))}${row(cell('г'))}</w:tbl>${p()}</w:tc>` + cell('Д'))}</w:tbl></w:tc>${p('После')}`)), 'А | б | в г | Д\nПосле');
 });
 test('words struck out in Word are not read, and a hyphen that keeps a line together is', async () => {
   const run = (properties: string, words: string) => `<w:r w:rsidR="1"><w:rPr>${properties}</w:rPr>${words}</w:r>`, t = (words: string) => `<w:t>${words}</w:t>`;
@@ -252,8 +265,10 @@ test('a page made out once is kept, whichever fails later, and the model is know
   await tick(now + 120 * minute);
   assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nзавтра`); env.store.close();
   // When every page came at one time or another, nothing is missing.
-  const parts = reading('один', bad, 'три', bad, 'два', 'три');
+  const parts = reading('один', bad, 'три', 'другой', bad, 'раз', bad, 'два', 'три');
   await assert.rejects(parts.model.read(three, yes), PartlyRead);
+  await assert.rejects(parts.model.read(pdf(notice, { pages: 2 }), yes), PartlyRead);
+  assert.equal(await parts.model.read(pdf(notice), yes), `${PAGES}\nраз`);
   assert.equal(await parts.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
 });
 test('a document with a page that keeps failing is tried three times, and the rest of it kept', async () => {
