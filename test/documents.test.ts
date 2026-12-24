@@ -290,6 +290,11 @@ test('a page made out once is kept, whichever fails later, and the model is know
   const cut = reading('один', away, '', 'два', 'три');
   await assert.rejects(cut.model.read(three, yes), ModelUnavailable);
   assert.equal(await cut.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
+  // So is one read before WhatsApp was cut off.
+  const off = reading('один', bad, 'два', 'три');
+  let asked = 0;
+  assert.equal(await off.model.read(three, () => asked++ < 1), undefined);
+  assert.equal(await off.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
   // Nothing new was said, so nothing shows that the model is back.
   const useless = reading('один', bad, bad, bad, bad, bad);
   await assert.rejects(useless.model.read(three, yes), PartlyRead);

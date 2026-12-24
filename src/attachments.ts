@@ -83,16 +83,13 @@ export class DocumentModel implements AttachmentModel {
   /** What was made out so far of the documents that are to be tried again. The pages that fail may not be the same each time. */
   private kept = new Map<string, (string | undefined)[]>();
   constructor(private model: Pick<PictureModel, 'readPage'>) {}
-  private keep(id: string, said: (string | undefined)[]) {
-    this.kept.set(id, said);
-    if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
-  }
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
     if ('text' in content) return new Unasked(content.text);
     if (!content.pages.some(Boolean)) return new Unasked();
     const id = createHash('sha256').update(file).digest('hex'), said = this.kept.get(id) ?? content.pages.map(() => undefined);
-    this.kept.delete(id);
+    this.kept.delete(id); this.kept.set(id, said);
+    if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
     let answered = false, hung = 0, failure: unknown;
     for (const [i, page] of content.pages.entries()) {
       if (!wanted()) return;
@@ -106,7 +103,6 @@ export class DocumentModel implements AttachmentModel {
         answered = true; hung = 0;
       } catch (e) {
         failure ??= e; hung = late(e) ? hung + 1 : 0;
-        this.keep(id, said);
         if (away(e) || (late(e) && !answered)) throw e;
       }
     }
