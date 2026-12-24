@@ -66,14 +66,19 @@ test('what was struck out, and the copy of a text box for older programs, are no
   assert.equal(await text(word(`<w:p><w:del><w:r><w:delText>в среду</w:delText></w:r></w:del><w:r><w:t>в четверг</w:t><w:tab/><w:t>9:30</w:t><w:br/><w:t>двор</w:t></w:r></w:p>${box}${p('После')}`)), 'в четверг\t9:30\nдвор\nРамка\nПосле');
 });
 test('an empty Word document has no words, and what is missing of one with pictures is said', async () => {
-  const picture = '<w:p><w:r><w:drawing><pic:pic xmlns:pic="x"/></w:drawing></w:r></w:p>';
+  const picture = '<w:p><w:r><w:drawing><pic:pic><pic:blipFill><a:blip r:embed="rId3"/></pic:blipFill></pic:pic></w:drawing></w:r></w:p>';
   assert.equal(await text(word(p(' '))), '');
   await assert.rejects(unpackDocument(word(picture)), refused(/only pictures/));
-  assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки и вставки в документе не прочитаны]');
-  for (const part of ['<w:drawing><dgm:relIds r:dm="rId4"/></w:drawing>', '<w:drawing><c:chart r:id="rId5"/></w:drawing>', '<w:object><o:OLEObject Type="Embed"/></w:object>']) {
-    assert.match(await text(word(`${p('Расписание:')}<w:p><w:r>${part}</w:r></w:p>`)), /вставки в документе не прочитаны/);
+  assert.equal(await text(word(p('Расписание:') + picture)), 'Расписание:\n[Картинки, сноски и вставки в документе не прочитаны]');
+  for (const part of ['<w:drawing><dgm:relIds xmlns:r="x" r:dm="rId4"/></w:drawing>', '<w:drawing><c:chart r:id="rId5"/></w:drawing>', '<w:object><o:OLEObject Type="Embed" r:id="rId6"/></w:object>', '<w:pict><v:imagedata r:id="rId7" o:title=""/></w:pict>',
+    '<w:drawing><wps:spPr><a:blipFill><a:blip r:embed="rId8"/></a:blipFill></wps:spPr></w:drawing>', '<w:footnoteReference w:id="2"/>', '<w:endnoteReference w:id="2"/>', '<w:pict><v:shape><v:textpath string="Сбор в 8:00"/></v:shape></w:pict>', '<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>', '<w:altChunk r:id="rId9"/>']) {
+    const holder = `<w:p><w:r>${part}</w:r></w:p>`;
+    assert.match(await text(word(p('Расписание:') + holder)), /^Расписание:\n+\[Картинки, сноски и вставки/, part);
+    await assert.rejects(unpackDocument(word(holder)), refused(/only pictures/), part);
   }
-  await assert.rejects(unpackDocument(word('<w:altChunk r:id="rId6"/>')), refused(/only pictures/));
+  // Links, headers and the paper it is printed on are in most files, and say nothing that is missed.
+  const usual = '<w:hyperlink r:id="rId1"><w:r><w:t>форма</w:t></w:r></w:hyperlink>', section = '<w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:footerReference r:id="rId3"/><w:printerSettings r:id="rId4"/></w:sectPr>';
+  assert.equal(await text(word(`<w:p>${usual}</w:p>${section}`)), 'форма');
   // A box that was drawn is not a picture.
   assert.equal(await text(word(`<w:p><w:r><w:drawing><wps:wsp><wps:txbx><w:txbxContent>${p('Сбор')}</w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r></w:p>`)), 'Сбор');
 });
@@ -172,21 +177,24 @@ const timeout = Object.assign(new Error('late'), { name: 'TimeoutError' }), bad 
 const PAGES = '[Прочитан по изображению, даты еврейскими буквами могут быть неточны]', LOST = '[Эту страницу не удалось прочитать]';
 const three = pdf(notice, { pages: 3 }), yes = () => true;
 test('the pages of a PDF are read one after another and put together', async () => {
-  for (const [answers, said] of [
+  const number = 'BT /F1 12 Tf 300 20 Td (1) Tj ET';
+  for (const [answers, said, drawn] of [
     [['один', 'два', 'три'], `${PAGES}\nодин\n\nдва\n\nтри`],
     [['один', undefined, ''], `${PAGES}\nодин\n\n${LOST}`],
     [['', '', ''], ''], [['', undefined, ''], undefined], [[undefined, undefined, undefined], undefined],
-  ] as const) {
+    // The file has words where the model sees none.
+    [['', '', ''], undefined, notice], [['', 'два', ''], `${PAGES}\n${LOST}\n\nдва\n\n${LOST}`, notice],
+  ] as [(string | undefined)[], string | undefined, string?][]) {
     const { model, sent, words } = reading(...answers);
-    assert.equal(await model.read(three, yes), said);
-    assert.deepEqual(words, Array(3).fill('Trip on Monday'));
+    assert.equal(await model.read(pdf(drawn ?? number, { pages: 3 }), yes), said);
+    assert.deepEqual(words, Array(3).fill(drawn ? 'Trip on Monday' : '1'));
     assert.ok(sent.length === 3 && sent.every(page => pictureType(page) === 'image/png'));
   }
   const long = reading(...Array(MAX_PAGES).fill('слова'));
   const more = '[Прочитаны только первые 10 страниц из 24]';
   assert.ok(String(await long.model.read(pdf(notice, { pages: 24 }), yes)).endsWith(`слова\n\n${more}`));
   // Nobody knows whether the others have no words either.
-  assert.equal(await reading(...Array(MAX_PAGES).fill('')).model.read(pdf(notice, { pages: 24 }), yes), more);
+  assert.equal(await reading(...Array(MAX_PAGES).fill('')).model.read(pdf('', { pages: 24 }), yes), more);
   assert.equal(long.sent.length, MAX_PAGES);
 });
 test('what was read is not lost with a page that fails, unless nobody answers', async () => {

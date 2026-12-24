@@ -91,7 +91,9 @@ export class DocumentModel implements AttachmentModel {
       // A model that let two pages in a row wait in vain is not asked about the rest.
       if (!page || hung === 2) { said.push(undefined); continue; }
       try {
-        said.push(await this.model.readPage(Buffer.from(page.picture), page.words));
+        const text = await this.model.readPage(Buffer.from(page.picture), page.words);
+        // Letters in a font that is not in the file are not drawn, so the page looks empty.
+        said.push(text || !/\p{L}{2}/u.test(page.words) ? text : undefined);
         answered = true; hung = 0;
       } catch (e) {
         if (away(e) || (late(e) && !answered)) throw e;

@@ -49,6 +49,13 @@ function unzip(archive: Buffer, name: string): Buffer | undefined {
 }
 /** A copy for older programs of what stands before it, what was moved away from here, and how words looked before they were changed. */
 const SKIPPED = ['mc:Fallback', 'w:moveFrom', 'w:rPrChange'];
+/**
+ * What a Word document says anywhere but in its own words. A notice may be a picture put under a
+ * greeting. Pictures, diagrams, charts and whole files lie in other parts of the archive, and are
+ * all named by an attribute of the same family, as links, headers and footers are, which do not
+ * count. Notes are named by number; formulas and decorative lettering have words of their own kind.
+ */
+const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
 function wordText(xml: string) {
   let text = '', cells = 0, skipped = 0, struck = false;
@@ -132,8 +139,7 @@ async function open(file: Buffer): Promise<{ content: Content } | { refused: str
   const source = zipped && unzip(file, main || 'word/document.xml')?.toString('utf8');
   if (!source || !/<w:document[ >]/.test(source)) return { refused: 'Not a PDF or Word document' };
   const text = wordText(source);
-  // A notice may be a picture, a diagram or another file put into a page with only a greeting on it.
-  if (!/<(?:pic:pic|v:imagedata|dgm:relIds|cx?:chart|o:OLEObject|w:altChunk)[ >/]/.test(source)) return { content: { text } };
-  return text ? { content: { text: `${text}\n[Картинки и вставки в документе не прочитаны]` } } : { refused: 'The document holds only pictures or other files' };
+  if (!ELSEWHERE.test(source)) return { content: { text } };
+  return text ? { content: { text: `${text}\n[Картинки, сноски и вставки в документе не прочитаны]` } } : { refused: 'The document holds only pictures or other parts that are not read' };
 }
 if (!isMainThread && workerData?.task === TASK) parentPort!.postMessage(await open(Buffer.from(workerData.file)));
