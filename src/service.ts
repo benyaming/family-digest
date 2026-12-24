@@ -4,7 +4,7 @@ import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
 const UNREAD = ['image', 'video', 'document', 'audio'];
-/** How long a chat waits for a picture or a voice message: the time to read a dozen, and not enough to miss a call to come at once. */
+/** How long a chat waits for an attachment: the time to read a dozen pictures or one long PDF, and not enough to miss a call to come at once. */
 const ATTACHMENT_WAIT = 5 * 60000;
 /** A message that changed under its analysis while the model was running. */
 class StaleMessage extends Error {}
@@ -255,8 +255,8 @@ export class FamilyService {
           const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
             .all(group.id, message.id, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
-          // A picture full of text is cut, for the words under it come first, and so is a long talk.
-          const context = earlier.reverse().map(m => m.kind === 'image' || m.kind === 'audio' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
+          // A picture or document full of text is cut, for the words under it come first, and so is a long talk.
+          const context = earlier.reverse().map(m => m.kind !== 'text' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
           // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.
           const held = this.waiting(now).some(m => m.chat_id === group.id && this.awaitsAttachment(m, now));
           const later = this.store.saidAfter([message], this.config.chunkCharacters, held);

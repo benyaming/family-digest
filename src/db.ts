@@ -7,12 +7,18 @@ const messageId = (chatId: string, externalId: string) => hash(`${chatId}\0${ext
 export const DELETED = '[Сообщение удалено]';
 /** What stands for a picture nobody wrote a word under, or for a voice message, until it is read. */
 export const UNREAD_PICTURE = '[Изображение: содержимое не распознано]', UNREAD_VOICE = '[Голосовое сообщение: не расшифровано]';
+/** How a line that names a document ends until it is read. */
+export const UNREAD_DOCUMENT = '; содержимое не прочитано]';
 // Of dates written in Hebrew letters about half were misread in real pictures, and hardly any written in digits.
 const PICTURE_WORDS = '[Текст на картинке, даты еврейскими буквами могут быть прочитаны неточно]', PHOTO = '[Фотография без текста]';
 const VOICE_WORDS = '[Голосовое сообщение, расшифровка может быть неточной]', SILENCE = '[Голосовое сообщение без слов]';
 /** What a message says once its attachment is read: the sender's own words first, then the attachment's. */
 function wording(said: string, kind: string, attachment?: { state: AttachmentState; text: string }) {
   if (attachment?.state !== 'read' && attachment?.state !== 'wordless') return said;
+  if (kind === 'document') {
+    const named = said.endsWith(UNREAD_DOCUMENT) ? said.slice(0, -UNREAD_DOCUMENT.length) : said;
+    return attachment.state === 'read' ? `${named}; его текст:]\n${attachment.text}` : `${named}; в нём нет текста]`;
+  }
   const caption = said === UNREAD_PICTURE || said === UNREAD_VOICE ? '' : said, voice = kind === 'audio';
   if (attachment.state === 'wordless') return caption || (voice ? SILENCE : PHOTO);
   return [caption, `${voice ? VOICE_WORDS : PICTURE_WORDS}\n${attachment.text}`].filter(Boolean).join('\n');
@@ -186,7 +192,8 @@ export class Store {
       if (this.db.prepare("UPDATE attachments SET state=?,text=?,read_at=?,source=NULL WHERE message_id=? AND state='waiting'").run(state, text, Math.max(now, this.lastRead() + 1), id).changes !== 1) return false;
       const message = this.db.prepare('SELECT text,kind FROM messages WHERE id=?').get(id) as unknown as Message;
       const told = wording(message.text, message.kind, { state, text });
-      if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=?,revision=revision+1 WHERE id=?').run(told, +(state === 'wordless'), id);
+      // The name of a document is always there to be read, and so may be a caption above it.
+      if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=(analyzed AND ?) OR ?,revision=revision+1 WHERE id=?').run(told, +(state === 'wordless'), +(state === 'wordless' && message.kind !== 'document'), id);
       return true;
     });
   }
