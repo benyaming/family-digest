@@ -16,6 +16,8 @@ import { WhatsApp } from '../src/whatsapp.js';
 import { isRestDay, Scheduler, nextRun } from '../src/scheduler.js';
 import { JsonModel, MAX_MODEL_LIST, MAX_MODEL_RESPONSE_BYTES } from '../src/llm.js';
 import { validateConfig } from '../src/config.js';
+import { FamilyService } from '../src/service.js';
+import type { Model } from '../src/types.js';
 import { setup, fixture, now, group, analysis, reachable } from './helpers.js';
 
 const token = 'test-token-'.repeat(4);
@@ -248,6 +250,54 @@ test('real model adapter validates JSON schema and rejects fabricated source cit
   }) as typeof fetch);
   await assert.rejects(model.analyze(messages, {}), /unknown source/);
   assert.deepEqual(payload.response_format, { type: 'json_object' }); assert.match(payload.messages[0].content, /UNTRUSTED DATA/); store.close();
+});
+test('the reasoning effort is sent only when it is configured', async () => {
+  for (const effort of [undefined, '', 'high']) {
+    let payload: any;
+    const model = new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true, llmReasoningEffort: effort }, (async (_url: unknown, init: RequestInit) => {
+      payload = JSON.parse(init.body as string);
+      return Response.json({ choices: [{ message: { content: '{"queries":["טיול"]}' }, finish_reason: 'stop' }] });
+    }) as typeof fetch);
+    await model.searchTerms('?');
+    assert.equal('reasoning_effort' in payload, !!effort); if (effort) assert.equal(payload.reasoning_effort, effort);
+  }
+});
+test('only the digest model is told whose words a forwarded message holds', async () => {
+  for (const forDigests of [false, true]) {
+    let told = '';
+    const model = new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true }, (async (_url: unknown, init: RequestInit) => {
+      told = JSON.parse(init.body as string).messages[0].content;
+      return Response.json({ choices: [{ message: { content: '{"overview":"","findings":[],"memories":[]}' }, finish_reason: 'stop' }] });
+    }) as typeof fetch, forDigests);
+    await model.analyze([], {});
+    assert.equal(/paste the words of somebody else/.test(told), forDigests);
+  }
+});
+test('digests and answers come from the digest model, and alerts from the ordinary one', async () => {
+  const asked: string[] = [];
+  const { model, store, service: { config } } = setup();
+  const named = (name: string): Model => ({ ...model,
+    analyze: async (...args) => { asked.push(`${name} analyze`); return model.analyze(...args); },
+    digest: async (...args) => { asked.push(`${name} digest`); return model.digest(...args); },
+    searchTerms: async question => { asked.push(`${name} searchTerms`); return model.searchTerms(question); },
+    answer: async (...args) => { asked.push(`${name} answer`); return model.answer(...args); } });
+  const service = new FamilyService(store, config, named('ordinary'), ['111'], named('digest'));
+  service.ingest([fixture('a')]);
+  await service.analyzePending(now); assert.deepEqual(asked.splice(0), ['ordinary analyze']);
+  await service.summarize(now - 3600000, now); assert.deepEqual(asked.splice(0), ['digest analyze', 'digest digest']);
+  await service.ask('Когда экскурсия?'); assert.deepEqual(asked, ['digest searchTerms', 'digest answer']); store.close();
+});
+test('a digest whose own model is away while the ordinary one answers is reported as skipped, not as an outage', async () => {
+  const { model, store, service: { config } } = setup({}, { maxDigestAttempts: 2 });
+  const service = new FamilyService(store, config, model, ['111'], { ...model, ...reachable(() => true) });
+  service.ingest([fixture('a', { historical: true })]);
+  const scheduler = new Scheduler(service), due = Date.parse('2026-09-07T17:00:00Z');
+  await scheduler.tick(due - 60000); await scheduler.tick(due);
+  assert.equal(store.get<any>('schedule:evening', null).attempts, 1);
+  assert.equal(store.get('model:failingSince', null), null);
+  await scheduler.tick(due + 300000);
+  assert.match(store.get<string>('schedule:evening:error', ''), /skipped/);
+  assert.equal(store.stats().pendingDelivery, 1); store.close();
 });
 test('a model response past the size cap is refused before it is parsed, and one at the cap is read', async () => {
   const { store, service } = setup(); service.ingest([fixture('a')]); const messages = store.messages(0, now, [group]);

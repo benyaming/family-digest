@@ -58,9 +58,13 @@ function assertListsBounded(value: unknown, depth = 0): void {
   for (const item of Object.values(value)) assertListsBounded(item, depth + 1);
 }
 
+// Told to the digest model alone: the model that writes the alerts told parents less once it had read this.
+const speakers = `
+A parent may paste the words of somebody else, such as a coordinator, as an ordinary message; the message after it often says whose words they were ("a message from Dana"). Then that person said and did what it tells, not the parent who sent it: name that person and their role, and address any reply to them.`;
+
 export class JsonModel implements Model {
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'>, private request: typeof fetch = fetch) {}
+  constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'> & Partial<Pick<Env, 'llmReasoningEffort'>>, private request: typeof fetch = fetch, private forDigests = false) {}
   private async json<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, instruction: string, data: unknown): Promise<T> {
     if (!this.env.llmModel) throw new Error('LLM_MODEL is not configured');
     const run = async () => {
@@ -70,8 +74,9 @@ export class JsonModel implements Model {
             method: 'POST', signal: AbortSignal.timeout(90000),
             headers: { 'content-type': 'application/json', ...(this.env.llmApiKey ? { authorization: `Bearer ${this.env.llmApiKey}` } : {}) },
             body: JSON.stringify({ model: this.env.llmModel,
+              ...(this.env.llmReasoningEffort ? { reasoning_effort: this.env.llmReasoningEffort } : {}),
               ...(this.env.llmJsonMode ? { response_format: { type: 'json_object' } } : {}),
-              messages: [{ role: 'system', content: `${safety}\n${instruction}` }, { role: 'user', content: JSON.stringify(data, (key, value) => key.startsWith('attachment') ? undefined : value) }],
+              messages: [{ role: 'system', content: `${safety}\n${instruction}${this.forDigests ? speakers : ''}` }, { role: 'user', content: JSON.stringify(data, (key, value) => key.startsWith('attachment') ? undefined : value) }],
             }),
           }).catch(e => { throw e?.name === 'TimeoutError' ? e : new ModelUnavailable('Model API is unreachable', { cause: e }); });
           if (!response.ok) {

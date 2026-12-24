@@ -45,7 +45,8 @@ export class FamilyService {
   private failed = new Map<string, { revision: number; count: number; retryAt: number }>();
   private faults(message: Message) { const known = this.failed.get(message.id); return known?.revision === message.revision ? known : undefined; }
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
-  constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = []) {}
+  /** `digestModel` writes the digests and answers the parents' questions; everything else is for `model`. */
+  constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = [], private digestModel: Model = model) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
   // onboarding happens from Telegram. config.json seeds the first run and supplies the
   // per-group children/context that a chat command cannot express well.
@@ -185,8 +186,8 @@ export class FamilyService {
         if (!this.chatIds.includes(group.id)) break;
         const own = new Set(chunk.map(m => m.id));
         const analysis = chunk[0]!.timestamp < from
-          ? await this.model.analyze(chunk, { ...this.context(group, to), knownEvents: this.shownEvents(group, to) }, [], this.store.saidAfter(chunk, this.config.chunkCharacters, true))
-          : await this.model.analyze(chunk, this.context(group, to));
+          ? await this.digestModel.analyze(chunk, { ...this.context(group, to), knownEvents: this.shownEvents(group, to) }, [], this.store.saidAfter(chunk, this.config.chunkCharacters, true))
+          : await this.digestModel.analyze(chunk, this.context(group, to));
         analysis.findings = analysis.findings.filter(f => f.sources.some(id => own.has(id)));
         this.store.transaction(() => this.record(group, analysis, Date.now()));
         note.overviews.push(analysis.overview);
@@ -199,7 +200,7 @@ export class FamilyService {
     else {
       // A group turned off while the others were being read is left out from here on.
       const notes = read.filter(r => this.chatIds.includes(r.id)).map(r => r.note);
-      const digest = notes.length ? await this.model.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
+      const digest = notes.length ? await this.digestModel.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
       if (digest.actions.length) parts.push('\nСделать', ...digest.actions.map(a => `☐ ${a.who ? `${a.who}: ` : ''}${a.text}`));
       const told = digest.groups.filter(g => notes[g.group - 1]);
       if (told.length) parts.push('\nВ группах', ...told.map(g => `• ${notes[g.group - 1]!.group}: ${g.summary}`));
@@ -476,14 +477,14 @@ export class FamilyService {
     }
   }
   async ask(question: string) {
-    const terms = await this.model.searchTerms(question);
+    const terms = await this.digestModel.searchTerms(question);
     const found = new Map<string, Message>();
     for (const query of [question, ...terms]) for (const m of this.store.search(query, this.chatIds, 12)) found.set(m.id, m);
     const messages = [...found.values()].slice(0, 50);
     // Keep retrieval bounded; disclose when only part of the matching history fits.
     const chunks = chunkMessages(messages, this.config.chunkCharacters * 2);
     const selected = chunks[0] || [];
-    const result = await this.model.answer(question, selected, this.context());
+    const result = await this.digestModel.answer(question, selected, this.context());
     const sources = result.sources.map(id => this.store.source(id, this.chatIds)).filter((m): m is Message => !!m);
     return { ...result, sources, text: `${result.answer}${chunks.length > 1 ? '\nПоказана часть найденных сообщений. Уточните запрос для более точного поиска.' : ''}` };
   }

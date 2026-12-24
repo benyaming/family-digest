@@ -20,7 +20,9 @@ chmodSync(env.dataDir, 0o700);
 const store = new Store(join(env.dataDir, 'family.sqlite'));
 store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
-const service = new FamilyService(store, config, new JsonModel(env), env.telegramChats);
+const model = new JsonModel(env);
+const digestModel = env.digestModel || env.digestReasoningEffort ? new JsonModel({ ...env, llmModel: env.digestModel || env.llmModel, llmReasoningEffort: env.digestReasoningEffort }, fetch, true) : model;
+const service = new FamilyService(store, config, model, env.telegramChats, digestModel);
 const readers = [
   ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env), log), new AttachmentReader(service, 'document', new DocumentModel(new PictureModel(env)), log)] : []),
   ...(env.speechModel ? [new AttachmentReader(service, 'audio', new VoiceModel(env), log)] : []),
