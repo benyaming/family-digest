@@ -252,6 +252,8 @@ export class AttachmentReader {
     if (this.busy) return;
     this.busy = true;
     try {
+      // Of what was deleted or given up on meanwhile, nothing is kept.
+      for (const id of this.faults.keys()) if (!this.service.store.unreadAttachment(id)) this.faults.delete(id);
       while (!this.stopped && this.linked() && clock() >= this.pause.until) {
         const attachment = this.service.store.nextAttachment(this.kind, this.service.chatIds, clock());
         if (!attachment) return;
@@ -297,6 +299,7 @@ export class AttachmentReader {
       if (!unasked) this.answered();
       if (text === undefined) giveUp(new AttachmentRefused('Its words cannot be made out')); else end(text ? 'read' : 'wordless', text);
     } catch (e) {
+      if (!wanted()) return;
       if (e instanceof AttachmentRefused) return giveUp(e);
       // A model that is wrongly set up, or hangs, fails on everything. So a failure speaks against
       // an attachment only when the model has answered since it last failed on the same one, and

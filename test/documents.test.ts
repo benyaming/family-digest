@@ -75,7 +75,7 @@ test('merged cells keep the others under their own days', async () => {
 });
 test('words struck out or hidden in Word are not read, and a hyphen that keeps a line together is', async () => {
   const run = (properties: string, words: string) => `<w:r w:rsidR="1"><w:rPr>${properties}</w:rPr>${words}</w:r>`, t = (words: string) => `<w:t>${words}</w:t>`;
-  assert.equal(await text(word(`<w:p><w:pPr><w:rPr><w:strike/></w:rPr></w:pPr>${run('', t('Забрать в '))}${run('<w:b/><w:strike/>', t('13:00'))}${run('<w:dstrike w:val="true"/>', t('13:15'))}${run('<w:vanish/>', t('служебное'))}${run('<w:strike/><w:vanish w:val="0"/>', t('13:30'))}${run('<w:strike w:val="0"/><w:vanish w:val="false"/>', t('12:30'))}<w:r>${t(', классы 1')}<w:noBreakHyphen/>${t('3')}</w:r></w:p>`)), 'Забрать в 12:30, классы 1-3');
+  assert.equal(await text(word(`<w:p><w:pPr><w:rPr><w:strike/></w:rPr></w:pPr>${run('', t('Забрать в '))}${run('<w:b/><w:strike/>', t('13:00'))}${run('<w:dstrike w:val="true"/>', t('13:15'))}${['<w:vanish/>', '<w:vanish></w:vanish>', '<w:vanish />', '<w:vanish\n/>', "<w:vanish w:val='1'/>", '<w:strike></w:strike>'].map(hidden => run(hidden, t('служебное'))).join('')}${run('<w:strike/><w:vanish w:val="0"/>', t('13:30'))}${run(`<w:strike w:val="0"/><w:vanish w:val='false'></w:vanish>`, t('12:30'))}<w:r>${t(', классы 1')}<w:noBreakHyphen/>${t('3')}</w:r></w:p>`)), 'Забрать в 12:30, классы 1-3');
 });
 test('what was struck out, and the copy of a text box for older programs, are not read', async () => {
   const box = `<mc:AlternateContent><mc:Choice Requires="wps">${p('Рамка')}</mc:Choice><mc:Fallback>${p('Рамка')}</mc:Fallback></mc:AlternateContent>`;
@@ -115,7 +115,7 @@ test('ticks and crosses are kept, and a sign nobody knows leaves a mark', async 
 test('words in a style that hides them are not read', async () => {
   const kind = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', run = (style: string, words: string) => `<w:r><w:rPr>${style}</w:rPr><w:t>${words}</w:t></w:r>`;
   const styles = `<w:styles><w:docDefaults/>${[
-    ['Note', '<w:rPr><w:b/><w:vanish/></w:rPr>'], ['Child', '<w:basedOn w:val="Note"/>'], ['Shown', '<w:basedOn w:val="Note"/><w:rPr><w:vanish w:val="0"/></w:rPr>'],
+    ['Note', '<w:rPr><w:b/><w:vanish/></w:rPr>'], ['Child', "<w:basedOn w:val='Note'></w:basedOn>"], ['Shown', '<w:basedOn w:val="Note"/><w:rPr><w:vanish w:val="0"/></w:rPr>'],
     ['Plain', '<w:rPr><w:b/></w:rPr>'], ['Round', '<w:basedOn w:val="Round"/>'],
   ].map(([id, inside]) => `<w:style w:type="character" w:styleId="${id}"><w:name w:val="x"/>${inside}</w:style>`).join('')}</w:styles>`;
   const body = `<w:p>${run('<w:rStyle w:val="Note"/>', 'а')}${run('<w:rStyle w:val="Child"/>', 'б')}${run('<w:rStyle w:val="Shown"/>', 'В')}${run('<w:rStyle w:val="Plain"/>', 'Г')}${run('<w:rStyle w:val="Round"/>', 'Д')}${run('<w:rStyle w:val="Note"/><w:vanish w:val="0"/>', 'Е')}${run('', 'Ж')}</w:p>`
@@ -271,7 +271,7 @@ function shelf(files: Record<string, Buffer>, readPage: () => Promise<string | u
   const add = (name: string, at: number) => env.store.insert(fixture(name, { kind: 'document', text: `[Документ: ${name}${UNREAD_DOCUMENT}`, attachment: name }), at);
   const reader = new AttachmentReader(env.service, 'document', new DocumentModel({ readPage }), undefined, async source => files[source]!);
   const of = (name: string) => ({ ...env.store.db.prepare('SELECT a.state,m.text FROM attachments a JOIN messages m ON m.id=a.message_id WHERE m.external_id=?').get(name)! }) as { state: string; text: string };
-  return { env, add, of, tick: (at: number) => reader.tick(() => at), error: () => env.store.get('attachments:document:error', null) };
+  return { env, reader, add, of, tick: (at: number) => reader.tick(() => at), error: () => env.store.get('attachments:document:error', null) };
 }
 test('Word files say nothing about a model that refuses everything, and cost no PDF', { timeout: 60000 }, async () => {
   const docx = word(p('Сбор в 8:00')), files = { pdf: pdf(notice), a: docx, b: docx, c: docx, d: docx };
@@ -290,6 +290,17 @@ test('what was read of a document is kept too when the model hangs at the last a
   await tick(now + 40 * minute);
   assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nтри`);
   assert.equal(answers.length, 0); env.store.close();
+});
+test('what was read of a document is not kept once nobody may read it any more', async () => {
+  // WhatsApp is unlinked while the last answer is awaited, or the message is deleted before it is asked for.
+  const answers: (string | Error)[] = ['один', bad, 'три', bad, 'один', bad, 'один', bad, 'один'];
+  const { env, reader, add, of, tick } = shelf({ pdf: three }, async () => { const answer = answers.shift()!; if (answers.length === 3) env.store.set('wa:status', 'disabled'); if (answer instanceof Error) throw answer; return answer; });
+  const faults = (reader as unknown as { faults: Map<string, unknown> }).faults;
+  add('pdf', now); await tick(now); await tick(now + 10 * minute); await tick(now + 30 * minute);
+  assert.equal(answers.length, 3); assert.equal(of('pdf').state, 'waiting'); assert.ok(of('pdf').text.endsWith(UNREAD_DOCUMENT));
+  env.store.set('wa:status', 'connected'); assert.equal(faults.size, 1);
+  env.store.edit(fixture('pdf').chatId, 'pdf', DELETED, now + 31 * minute, true);
+  await tick(now + 32 * minute); assert.deepEqual([faults.size, answers.length], [0, 3]); env.store.close();
 });
 test('a page made out once is kept, whichever fails later, and the model is known to be back', async () => {
   // The second page never comes, and the third not the first time. Before that nobody answers.

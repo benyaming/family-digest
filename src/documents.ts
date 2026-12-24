@@ -60,19 +60,20 @@ function related(file: Buffer, part: string, kind: string) {
   const target = relation && / Target="([^"]+)"/.exec(relation)?.[1];
   return target && (target.startsWith('/') ? target.slice(1) : folder + target);
 }
+/** What a property is set to, if it says so, and whether it is switched off. */
+const value = (tag: string) => /\sw:val=["']([^"']*)/.exec(tag)?.[1], off = (tag: string) => /^(?:0|false|off)$/.test(value(tag) ?? '');
 /** Tells the styles that hide whatever is written in them, by themselves or like the one they are based on. */
 function hidingStyles(xml = '') {
   const styles = new Map<string, { hides?: boolean; base?: string }>();
   let style: { hides?: boolean; base?: string } = {};
   for (const [all, tag] of xml.matchAll(/<w:(style|basedOn|vanish)\b[^<>]*>/g)) {
-    if (tag === 'style') styles.set(/ w:styleId="([^"]*)"/.exec(all)?.[1] ?? '', style = {});
-    else if (tag === 'basedOn') style.base = / w:val="([^"]*)"/.exec(all)?.[1];
-    else style.hides = !OFF.test(all);
+    if (tag === 'style') styles.set(/\sw:styleId=["']([^"']*)/.exec(all)?.[1] ?? '', style = {});
+    else if (tag === 'basedOn') style.base = value(all);
+    else style.hides = !off(all);
   }
   const hides = (id = '', depth = 0): boolean => { const found = styles.get(id); return !!found && depth < 20 && (found.hides ?? hides(found.base, depth + 1)); };
-  return (tag: string) => hides(/ w:val="([^"]*)"/.exec(tag)?.[1]);
+  return (tag: string) => hides(value(tag));
 }
-const OFF = /"(?:0|false|off)"/;
 /** The marks of the fonts Word draws them with, by their numbers there. */
 const MARKS: Record<string, string> = { fc: '✓', fb: '✗', fe: '☑', fd: '☒', a8: '☐', '6f': '☐', '71': '☐' };
 /** A copy for older programs of what stands before it, what was moved away from here, and how words, cells and rows were before they were changed. */
@@ -102,7 +103,7 @@ function wordText(xml: string, hides: (style: string) => boolean) {
     size += cell.columns * (again.length + 1); text = cell.before;
   };
   const endRow = () => { text += (rows.pop() ?? []).join(' | ') + end(); };
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|vanish|[rp]Style|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?:\s[^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|vanish|[rp]Style|gridSpan|gridBefore|vMerge)(?:\s[^<>]*)?\/?>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?:\s[^<>]*)?>/g)) {
     if (skipped(open)) { if (!all.endsWith('/>')) skip++; continue; }
     if (skipped(close)) { skip--; continue; }
     if (skip > 0) continue;
@@ -112,8 +113,8 @@ function wordText(xml: string, hides: (style: string) => boolean) {
     // Word has no more than 63 columns.
     const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
     switch (tag ?? open ?? `/${close}`) {
-      case 'strike': case 'dstrike': struck ||= !OFF.test(all); break;
-      case 'vanish': hidden = !OFF.test(all); break;
+      case 'strike': case 'dstrike': struck ||= !off(all); break;
+      case 'vanish': hidden = !off(all); break;
       case 'rStyle': hidden ||= hides(all); break;
       case 'pStyle': buried = hides(all); break;
       case '/w:p': buried = false; text += end(); break;
