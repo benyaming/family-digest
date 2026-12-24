@@ -45,6 +45,7 @@ export class FamilyService {
   private failed = new Map<string, { revision: number; count: number; retryAt: number }>();
   private faults(message: Message) { const known = this.failed.get(message.id); return known?.revision === message.revision ? known : undefined; }
   private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
+  /** `digestModel` writes the digests and answers the parents' questions; everything else is for `model`. */
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = [], private digestModel: Model = model) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
   // onboarding happens from Telegram. config.json seeds the first run and supplies the
@@ -476,14 +477,14 @@ export class FamilyService {
     }
   }
   async ask(question: string) {
-    const terms = await this.model.searchTerms(question);
+    const terms = await this.digestModel.searchTerms(question);
     const found = new Map<string, Message>();
     for (const query of [question, ...terms]) for (const m of this.store.search(query, this.chatIds, 12)) found.set(m.id, m);
     const messages = [...found.values()].slice(0, 50);
     // Keep retrieval bounded; disclose when only part of the matching history fits.
     const chunks = chunkMessages(messages, this.config.chunkCharacters * 2);
     const selected = chunks[0] || [];
-    const result = await this.model.answer(question, selected, this.context());
+    const result = await this.digestModel.answer(question, selected, this.context());
     const sources = result.sources.map(id => this.store.source(id, this.chatIds)).filter((m): m is Message => !!m);
     return { ...result, sources, text: `${result.answer}${chunks.length > 1 ? '\nПоказана часть найденных сообщений. Уточните запрос для более точного поиска.' : ''}` };
   }

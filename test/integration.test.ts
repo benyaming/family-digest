@@ -273,16 +273,19 @@ test('only the digest model is told whose words a forwarded message holds', asyn
     assert.equal(/paste the words of somebody else/.test(told), forDigests);
   }
 });
-test('a digest is written by its own model, and alerts by the ordinary one', async () => {
+test('digests and answers come from the digest model, and alerts from the ordinary one', async () => {
   const asked: string[] = [];
   const { model, store, service: { config } } = setup();
   const named = (name: string): Model => ({ ...model,
     analyze: async (...args) => { asked.push(`${name} analyze`); return model.analyze(...args); },
-    digest: async (...args) => { asked.push(`${name} digest`); return model.digest(...args); } });
+    digest: async (...args) => { asked.push(`${name} digest`); return model.digest(...args); },
+    searchTerms: async question => { asked.push(`${name} searchTerms`); return model.searchTerms(question); },
+    answer: async (...args) => { asked.push(`${name} answer`); return model.answer(...args); } });
   const service = new FamilyService(store, config, named('ordinary'), ['111'], named('digest'));
   service.ingest([fixture('a')]);
   await service.analyzePending(now); assert.deepEqual(asked.splice(0), ['ordinary analyze']);
-  await service.summarize(now - 3600000, now); assert.deepEqual(asked, ['digest analyze', 'digest digest']); store.close();
+  await service.summarize(now - 3600000, now); assert.deepEqual(asked.splice(0), ['digest analyze', 'digest digest']);
+  await service.ask('Когда экскурсия?'); assert.deepEqual(asked, ['digest searchTerms', 'digest answer']); store.close();
 });
 test('a digest whose own model is away while the ordinary one answers is reported as skipped, not as an outage', async () => {
   const { model, store, service: { config } } = setup({}, { maxDigestAttempts: 2 });

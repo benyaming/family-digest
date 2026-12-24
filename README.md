@@ -122,7 +122,9 @@ WHATSAPP_ENABLED=true
 
 `LLM_BASE_URL` should end at the API version prefix, such as `/v1`; the application adds `/chat/completions`. `LLM_JSON_MODE=false` omits `response_format` for providers that don't implement it, but the returned JSON still must pass validation. The model is called once for every new message, and for requested/scheduled digests and questions. Broad historical summaries make one request per text chunk, so start with a short period and check quality and usage.
 
-A digest may use another model of the same provider: set `DIGEST_MODEL`, and `DIGEST_REASONING_EFFORT` for how long it thinks before answering. A digest written with much reasoning takes a few minutes, and new alerts wait until it is ready. The notice about an outage is about `LLM_MODEL` only; a digest its own model could not write is reported as skipped.
+`LLM_REASONING_EFFORT` says how long the model thinks before it answers, such as `none` or `high`; left empty, it is not sent and the provider's default holds.
+
+Digests and answers to questions may use another model of the same provider: set `DIGEST_MODEL`, and `DIGEST_REASONING_EFFORT` for how long that one thinks. A digest written with much reasoning takes a few minutes, and new alerts wait until it is ready. The notice about an outage is about `LLM_MODEL` only; a digest its own model could not write is reported as skipped. Without `DIGEST_MODEL`, `DIGEST_REASONING_EFFORT` alone makes `LLM_MODEL` think longer for them.
 
 **Reading pictures, documents and voice messages** is off until you name the models: one for pictures and documents, one for voice. Schools post invitations, timetables and lists as pictures and PDF files, often with no caption, and the answer everyone waits for may come as a voice message:
 

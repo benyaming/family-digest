@@ -64,7 +64,7 @@ A parent may paste the words of somebody else, such as a coordinator, as an ordi
 
 export class JsonModel implements Model {
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'> & { llmReasoningEffort?: string }, private request: typeof fetch = fetch, private forDigests = false) {}
+  constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'> & Partial<Pick<Env, 'llmReasoningEffort'>>, private request: typeof fetch = fetch, private forDigests = false) {}
   private async json<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, instruction: string, data: unknown): Promise<T> {
     if (!this.env.llmModel) throw new Error('LLM_MODEL is not configured');
     const run = async () => {
