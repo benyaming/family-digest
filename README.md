@@ -122,6 +122,8 @@ WHATSAPP_ENABLED=true
 
 `LLM_BASE_URL` should end at the API version prefix, such as `/v1`; the application adds `/chat/completions`. `LLM_JSON_MODE=false` omits `response_format` for providers that don't implement it, but the returned JSON still must pass validation. The model is called once for every new message, and for requested/scheduled digests and questions. Broad historical summaries make one request per text chunk, so start with a short period and check quality and usage.
 
+A digest may use another model of the same provider: set `DIGEST_MODEL`, and `DIGEST_REASONING_EFFORT` for how long it thinks before answering. A digest written with much reasoning takes a few minutes, and new alerts wait until it is ready. The notice about an outage is about `LLM_MODEL` only; a digest its own model could not write is reported as skipped.
+
 **Reading pictures, documents and voice messages** is off until you name the models: one for pictures and documents, one for voice. Schools post invitations, timetables and lists as pictures and PDF files, often with no caption, and the answer everyone waits for may come as a voice message:
 
 ```dotenv
@@ -135,7 +137,7 @@ SPEECH_MODEL=whisper-large-v3-turbo
 SPEECH_LANGUAGE=he
 ```
 
-There is no default, and the text provider above is never used instead: these are also photos and voices of children, and a model you run yourself is the right place for them. Plain `http` is for the same machine or a network you trust, since the files and the key travel in it as they are. What a picture, a document or a voice message says becomes part of its message, and so goes to the text model like any other message. The pages of a PDF are sent to the picture model as pictures, each with the words the file holds for it; a Word document needs no model to be opened. The picture model's endpoint has to accept images as data URLs, `response_format` and `reasoning_effort: "none"`; Ollama does. The speech model's is `/audio/transcriptions` and gets a WAV file; the server of whisper.cpp will do when started with `--inference-path /v1/audio/transcriptions`. `SPEECH_LANGUAGE` is sent as it is, and left out when empty. `npm run cli -- status` shows under `attachments` whether each model answers, and `pendingAttachments` how many wait; the notice about an outage is only about the text model.
+There is no default, and the text provider above is never used instead: these are also photos and voices of children, and a model you run yourself is the right place for them. Plain `http` is for the same machine or a network you trust, since the files and the key travel in it as they are. What a picture, a document or a voice message says becomes part of its message, and so goes to the text model like any other message, and to `DIGEST_MODEL` when there is one. The pages of a PDF are sent to the picture model as pictures, each with the words the file holds for it; a Word document needs no model to be opened. The picture model's endpoint has to accept images as data URLs, `response_format` and `reasoning_effort: "none"`; Ollama does. The speech model's is `/audio/transcriptions` and gets a WAV file; the server of whisper.cpp will do when started with `--inference-path /v1/audio/transcriptions`. `SPEECH_LANGUAGE` is sent as it is, and left out when empty. `npm run cli -- status` shows under `attachments` whether each model answers, and `pendingAttachments` how many wait; the notice about an outage is only about the text model.
 
 ### 2. Set up Telegram for both parents
 

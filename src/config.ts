@@ -66,6 +66,7 @@ export function loadEnv() {
     llmBaseUrl: (e.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, ''),
     llmApiKey: e.LLM_API_KEY || '', llmModel: e.LLM_MODEL || '',
     llmJsonMode: e.LLM_JSON_MODE !== 'false',
+    digestModel: e.DIGEST_MODEL || '', digestReasoningEffort: e.DIGEST_REASONING_EFFORT || '',
     visionBaseUrl, visionApiKey: e.VISION_API_KEY || '', visionModel,
     speechBaseUrl, speechApiKey: e.SPEECH_API_KEY || '', speechModel, speechLanguage: e.SPEECH_LANGUAGE || '',
     telegramToken: e.TELEGRAM_BOT_TOKEN || '', telegramChats, telegramUsers,

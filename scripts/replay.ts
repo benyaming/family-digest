@@ -29,8 +29,8 @@ process.umask(0o077);
 closeSync(openSync(outPath, 'wx'));
 const history = new DatabaseSync(historyPath, { readOnly: true });
 const store = new Store(outPath);
-const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE } = process.env;
-const model = new JsonModel({ llmBaseUrl: LLM_BASE_URL.replace(/\/$/, ''), llmApiKey: LLM_API_KEY, llmModel: LLM_MODEL, llmJsonMode: LLM_JSON_MODE !== 'false' });
+const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE, LLM_REASONING_EFFORT } = process.env;
+const model = new JsonModel({ llmBaseUrl: LLM_BASE_URL.replace(/\/$/, ''), llmApiKey: LLM_API_KEY, llmModel: LLM_MODEL, llmJsonMode: LLM_JSON_MODE !== 'false', llmReasoningEffort: LLM_REASONING_EFFORT });
 const config = loadConfig();
 const service = new FamilyService(store, config, model, ['parent']);
 
