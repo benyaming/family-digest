@@ -53,6 +53,26 @@ function unzip(archive: Buffer, name: string): Buffer | undefined {
     return method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: MAX_WORD_BYTES });
   }
 }
+/** Where a part of a Word file says another one is, by the last word of what that is to it. */
+function related(file: Buffer, part: string, kind: string) {
+  const cut = part.lastIndexOf('/') + 1, folder = part.slice(0, cut);
+  const relation = unzip(file, `${folder}_rels/${part.slice(cut)}.rels`)?.toString('utf8').match(/<Relationship [^<>]*>/g)?.find(tag => tag.includes(`/${kind}"`));
+  const target = relation && / Target="([^"]+)"/.exec(relation)?.[1];
+  return target && (target.startsWith('/') ? target.slice(1) : folder + target);
+}
+/** Tells the styles that hide whatever is written in them, by themselves or like the one they are based on. */
+function hidingStyles(xml = '') {
+  const styles = new Map<string, { hides?: boolean; base?: string }>();
+  let style: { hides?: boolean; base?: string } = {};
+  for (const [all, tag] of xml.matchAll(/<w:(style|basedOn|vanish)\b[^<>]*>/g)) {
+    if (tag === 'style') styles.set(/ w:styleId="([^"]*)"/.exec(all)?.[1] ?? '', style = {});
+    else if (tag === 'basedOn') style.base = / w:val="([^"]*)"/.exec(all)?.[1];
+    else style.hides = !OFF.test(all);
+  }
+  const hides = (id = '', depth = 0): boolean => { const found = styles.get(id); return !!found && depth < 20 && (found.hides ?? hides(found.base, depth + 1)); };
+  return (tag: string) => hides(/ w:val="([^"]*)"/.exec(tag)?.[1]);
+}
+const OFF = /"(?:0|false|off)"/;
 /** The marks of the fonts Word draws them with, by their numbers there. */
 const MARKS: Record<string, string> = { fc: '✓', fb: '✗', fe: '☑', fd: '☒', a8: '☐', '6f': '☐', '71': '☐' };
 /** A copy for older programs of what stands before it, what was moved away from here, and how words, cells and rows were before they were changed. */
@@ -65,8 +85,10 @@ const skipped = (name?: string) => !!name && /^(?:mc:Fallback|w:moveFrom|w:\w+Pr
  */
 const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
 /** The words of a Word document, a paragraph or a table row to a line, without those struck out or hidden. */
-function wordText(xml: string) {
-  let text = '', skip = 0, struck = false, size = 0;
+function wordText(xml: string, hides: (style: string) => boolean) {
+  let text = '', skip = 0, struck = false, hidden = false, size = 0;
+  /** Whether the paragraph is in a style that hides it. */
+  let buried = false;
   // The rows being read, and the cells, with what stands before each: a cell may hold a table.
   const rows: string[][] = [], cells: { before: string; columns: number }[] = [];
   // Whatever would end a line, inside a cell stays on the line of its row.
@@ -80,23 +102,27 @@ function wordText(xml: string) {
     size += cell.columns * (again.length + 1); text = cell.before;
   };
   const endRow = () => { text += (rows.pop() ?? []).join(' | ') + end(); };
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|vanish|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|vanish|[rp]Style|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
     if (skipped(open)) { if (!all.endsWith('/>')) skip++; continue; }
     if (skipped(close)) { skip--; continue; }
     if (skip > 0) continue;
     // A small file can say one thing millions of times. This is well past what is kept of it.
     if ((size += 1 + (words?.length ?? 0)) > 10 * MAX_WORD_CHARACTERS) break;
-    if (words !== undefined) { text += struck ? '' : words; continue; }
+    if (words !== undefined) { text += struck || hidden ? '' : words; continue; }
     // Word has no more than 63 columns.
     const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
     switch (tag ?? open ?? `/${close}`) {
-      case 'strike': case 'dstrike': case 'vanish': struck ||= !/"(?:0|false|off)"/.test(all); break;
-      case 'w:r': struck = false; break;
+      case 'strike': case 'dstrike': struck ||= !OFF.test(all); break;
+      case 'vanish': hidden = !OFF.test(all); break;
+      case 'rStyle': hidden ||= hides(all); break;
+      case 'pStyle': buried = hides(all); break;
+      case '/w:p': buried = false; text += end(); break;
+      case 'w:r': struck = false; hidden = buried; break;
       case 'tab': text += '\t'; break;
       case 'noBreakHyphen': text += '-'; break;
-      case 'sym': text += struck ? '' : /"Wingdings"/.test(all) && MARKS[/w:char="(?:F0|00)?(..)"/i.exec(all)?.[1]?.toLowerCase() ?? ''] || '[?]'; break;
+      case 'sym': text += struck || hidden ? '' : /"Wingdings"/.test(all) && MARKS[/w:char="(?:F0|00)?(..)"/i.exec(all)?.[1]?.toLowerCase() ?? ''] || '[?]'; break;
       // A text box hangs in the middle of the paragraph it was drawn beside.
-      case 'w:txbxContent': text += /\S$/.test(text) ? end() : ''; break;
+      case 'w:txbxContent': text += /\S/.test(text.at(-1) ?? '') ? end() : ''; break;
       case 'w:tr': rows.push([]); break;
       case 'gridBefore': row?.push(...Array<string>(columns).fill('')); size += columns; break;
       case 'w:tc': cells.push({ before: text, columns: 1 }); text = ''; break;
@@ -112,8 +138,8 @@ function wordText(xml: string) {
   text = text.replace(/&(?:#x([\da-f]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/gi, (all, hex, dec, name) => {
     const code = hex ? parseInt(hex, 16) : Number(dec);
     return name ? entities[name.toLowerCase()]! : code <= 0x10ffff ? String.fromCodePoint(code) : all;
-  }).replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return Math.max(text.length, size / 10) > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS)}\n[Прочитано только начало документа]` : text;
+  }).split('\n').map(line => line.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return Math.max(text.length, size / 10) > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS).trimEnd()}\n[Прочитано только начало документа]` : text;
 }
 /** Red, green, blue and an unused byte for each dot, as a PNG file. */
 function png(width: number, height: number, dots: Uint8Array) {
@@ -167,10 +193,9 @@ async function open(file: Buffer): Promise<{ content: Content } | { refused: str
   if (file.subarray(0, 1024).includes('%PDF-')) return { content: await drawPages(file) };
   const zipped = file.toString('latin1', 0, 4) === 'PK\x03\x04';
   // Most programs call the words of a document word/document.xml, and some Word itself does not.
-  const main = zipped && unzip(file, '_rels/.rels')?.toString('utf8').match(/<Relationship [^<>]*\/officeDocument"[^<>]*>/)?.[0].match(/ Target="\/?([^"]+)"/)?.[1];
-  const source = zipped && unzip(file, main || 'word/document.xml')?.toString('utf8');
+  const main = zipped && related(file, '', 'officeDocument') || 'word/document.xml', source = zipped && unzip(file, main)?.toString('utf8');
   if (!source || !/<w:document[ >]/.test(source)) return { refused: 'Not a PDF or Word document' };
-  const text = wordText(source);
+  const styles = related(file, main, 'styles'), text = wordText(source, hidingStyles(styles && unzip(file, styles)?.toString('utf8')));
   if (!ELSEWHERE.test(source)) return { content: { text } };
   return text ? { content: { text: `${text}\n[Картинки, сноски и вставки в документе не прочитаны]` } } : { refused: 'The document holds only pictures or other parts that are not read' };
 }

@@ -112,6 +112,17 @@ test('ticks and crosses are kept, and a sign nobody knows leaves a mark', async 
   const sign = (font: string, char: string) => `<w:r><w:sym w:font="${font}" w:char="${char}"/></w:r>`, run = (words: string) => `<w:r><w:t xml:space="preserve">${words}</w:t></w:r>`;
   assert.equal(await text(word(`<w:p>${sign('Wingdings', 'F0FC')}${run(' Вс ')}${sign('Wingdings', 'F0FB')}${run(' Пн ')}${sign('Wingdings', '00A8')}${run(' Вт ')}${sign('Webdings', 'F0FC')}</w:p>`)), '✓ Вс ✗ Пн ☐ Вт [?]');
 });
+test('words in a style that hides them are not read', async () => {
+  const kind = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', run = (style: string, words: string) => `<w:r><w:rPr>${style}</w:rPr><w:t>${words}</w:t></w:r>`;
+  const styles = `<w:styles><w:docDefaults/>${[
+    ['Note', '<w:rPr><w:b/><w:vanish/></w:rPr>'], ['Child', '<w:basedOn w:val="Note"/>'], ['Shown', '<w:basedOn w:val="Note"/><w:rPr><w:vanish w:val="0"/></w:rPr>'],
+    ['Plain', '<w:rPr><w:b/></w:rPr>'], ['Round', '<w:basedOn w:val="Round"/>'],
+  ].map(([id, inside]) => `<w:style w:type="character" w:styleId="${id}"><w:name w:val="x"/>${inside}</w:style>`).join('')}</w:styles>`;
+  const body = `<w:p>${run('<w:rStyle w:val="Note"/>', 'а')}${run('<w:rStyle w:val="Child"/>', 'б')}${run('<w:rStyle w:val="Shown"/>', 'В')}${run('<w:rStyle w:val="Plain"/>', 'Г')}${run('<w:rStyle w:val="Round"/>', 'Д')}${run('<w:rStyle w:val="Note"/><w:vanish w:val="0"/>', 'Е')}${run('', 'Ж')}</w:p>`
+    + `<w:p><w:pPr><w:pStyle w:val="Note"/></w:pPr>${run('', 'з')}${run('<w:vanish w:val="0"/>', 'И')}${run('', 'к')}</w:p>${p('Л')}`;
+  const named = (target: string) => zip({ 'word/document.xml': `<w:document ><w:body>${body}</w:body></w:document>`, 'word/_rels/document.xml.rels': `<Relationships><Relationship Id="rId1" Type="${kind}/styles" Target="${target}"/></Relationships>`, 'word/styles2.xml': styles });
+  for (const target of ['styles2.xml', '/word/styles2.xml']) assert.equal(await text(named(target)), 'ВГДЕЖ\nИ\nЛ');
+});
 test('a text box stands apart from the words it was drawn beside', async () => {
   const box = (before: string) => `<w:p>${before}<w:r><w:pict><w:txbxContent>${p('12 января')}</w:txbxContent></w:pict></w:r><w:r><w:t>двор</w:t></w:r></w:p>`;
   assert.equal(await text(word(box('<w:r><w:t>Сбор в 8:00</w:t></w:r>'))), 'Сбор в 8:00\n12 января\nдвор');
@@ -184,6 +195,9 @@ test('a small Word file that says one thing millions of times is read from its b
     const said = await text(word(body));
     assert.ok(said.startsWith(start) && said.length < 41000 && said.endsWith('\n[Прочитано только начало документа]'), said.slice(-50));
   }
+  const started = Date.now();
+  assert.match(await text(word(`<w:p><w:r><w:t>а${' '.repeat(390000)}б</w:t></w:r></w:p>`)), /^а\n\[Прочитано только/);
+  assert.ok(Date.now() - started < 10000);
   // What was open when the file broke off is not lost.
   assert.equal(await text(word(`<w:tr><w:tc>${p('Вс')}</w:tc><w:tc><w:tr><w:tc>${p('Пн')}</w:tc><w:tc>${p('Вт')}`)), 'Вс | Пн | Вт');
   assert.equal(await text(word(p('Сбор'))), 'Сбор');
