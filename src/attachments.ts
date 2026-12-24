@@ -4,7 +4,7 @@ import { OggOpusDecoder } from 'ogg-opus-decoder';
 import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { Env } from './config.js';
-import { unpackDocument } from './documents.js';
+import { unpackDocument, type Page } from './documents.js';
 import { discard, MAX_MODEL_RESPONSE_BYTES, readCapped } from './llm.js';
 import type { FamilyService } from './service.js';
 import { AttachmentRefused, ModelUnavailable } from './types.js';
@@ -90,19 +90,21 @@ export class DocumentModel implements AttachmentModel {
     const id = createHash('sha256').update(file).digest('hex'), said = this.kept.get(id) ?? content.pages.map(() => undefined);
     this.kept.delete(id); this.kept.set(id, said);
     if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
-    let answered = false, hung = 0, failure: unknown;
+    const read = (page: Page) => this.model.readPage(Buffer.from(page.picture), page.words);
+    let known = content.pages.find((_, i) => said[i] !== undefined), answered = false, hung = 0, failure: unknown;
     for (const [i, page] of content.pages.entries()) {
       if (!wanted()) return;
       // A model that let two pages in a row wait in vain is not asked about the rest.
-      if (!page || hung === 2) continue;
+      if (!page || said[i] !== undefined || hung === 2) continue;
       try {
-        const text = await this.model.readPage(Buffer.from(page.picture), page.words);
+        const text = await read(page);
         // Letters in a font that is not in the file are not drawn, so the page looks empty. A number alone is that of the page.
-        // Every page is asked about again, which shows that the model is there, but what it said once is not lost.
-        said[i] ||= text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : said[i];
+        said[i] = text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : undefined;
         answered = true; hung = 0;
       } catch (e) {
         failure ??= e; hung = late(e) ? hung + 1 : 0;
+        // Whether that is the page or the model, one that it made out before will tell.
+        if (known && !answered && !away(e) && wanted()) { answered = await read(known).then(() => true, () => false); known = undefined; }
         if (away(e) || (late(e) && !answered)) throw e;
       }
     }

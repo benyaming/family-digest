@@ -6,7 +6,7 @@ import { AttachmentRefused } from './types.js';
 /** What is in a document: words, or its first pages (nothing for one that cannot be drawn) and how many there are. */
 type Content = { text: string } | { pages: (Page | null)[]; total: number };
 /** A page as it looks, and the words the file holds for it. */
-type Page = { picture: Uint8Array; words: string };
+export type Page = { picture: Uint8Array; words: string };
 export const MAX_PAGES = 10;
 // A page of A4 at about 150 dots an inch.
 const LONG_SIDE = 1700;
@@ -64,7 +64,7 @@ const skipped = (name?: string) => !!name && /^(?:mc:Fallback|w:moveFrom|w:\w+Pr
  * count. Notes are named by number; formulas and decorative lettering have words of their own kind.
  */
 const ELSEWHERE = /<(?!w:hyperlink |w:headerReference |w:footerReference |w:printerSettings |a:hlink)[^<>]* r:[a-z]+="|<(?:w:footnoteReference|w:endnoteReference|w:commentReference|v:textpath|m:t)[ >]/i;
-/** The words of a Word document, a paragraph or a table row to a line, without those struck out. */
+/** The words of a Word document, a paragraph or a table row to a line, without those struck out or hidden. */
 function wordText(xml: string) {
   let text = '', skip = 0, struck = false, size = 0;
   // The rows being read, and the cells, with what stands before each: a cell may hold a table.
@@ -80,7 +80,7 @@ function wordText(xml: string) {
     size += cell.columns * (again.length + 1); text = cell.before;
   };
   const endRow = () => { text += (rows.pop() ?? []).join(' | ') + end(); };
-  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
+  for (const [all, words, tag, close, open] of xml.matchAll(/<w:t(?: [^<>]*)?>([^<]*)|<w:(tab|br|cr|noBreakHyphen|sym|d?strike|vanish|gridSpan|gridBefore|vMerge)(?: [^<>]*)?\/>|<\/(w:p|w:tc|w:tr|mc:Fallback|w:moveFrom|w:\w+PrChange)>|<(w:r|w:tr|w:tc|w:txbxContent|mc:Fallback|w:moveFrom|w:\w+PrChange)(?: [^<>]*)?>/g)) {
     if (skipped(open)) { if (!all.endsWith('/>')) skip++; continue; }
     if (skipped(close)) { skip--; continue; }
     if (skip > 0) continue;
@@ -90,7 +90,7 @@ function wordText(xml: string) {
     // Word has no more than 63 columns.
     const row = rows.at(-1), cell = cells.at(-1), columns = Math.min(63, Number(/w:val="(\d{1,3})"/.exec(all)?.[1] ?? 1));
     switch (tag ?? open ?? `/${close}`) {
-      case 'strike': case 'dstrike': struck = !/"(?:0|false|off)"/.test(all); break;
+      case 'strike': case 'dstrike': case 'vanish': struck ||= !/"(?:0|false|off)"/.test(all); break;
       case 'w:r': struck = false; break;
       case 'tab': text += '\t'; break;
       case 'noBreakHyphen': text += '-'; break;

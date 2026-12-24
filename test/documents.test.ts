@@ -73,9 +73,9 @@ test('merged cells keep the others under their own days', async () => {
   // A table in a cell has rows of its own, and a cell without a table none.
   assert.equal(await text(word(`<w:tbl>${row(cell('А') + `<w:tc><w:tbl>${row(cell('б') + cell('в'))}${row(cell('г'))}</w:tbl>${p()}</w:tc>` + cell('Д'))}</w:tbl></w:tc>${p('После')}`)), 'А | б | в г | Д\nПосле');
 });
-test('words struck out in Word are not read, and a hyphen that keeps a line together is', async () => {
+test('words struck out or hidden in Word are not read, and a hyphen that keeps a line together is', async () => {
   const run = (properties: string, words: string) => `<w:r w:rsidR="1"><w:rPr>${properties}</w:rPr>${words}</w:r>`, t = (words: string) => `<w:t>${words}</w:t>`;
-  assert.equal(await text(word(`<w:p><w:pPr><w:rPr><w:strike/></w:rPr></w:pPr>${run('', t('Забрать в '))}${run('<w:b/><w:strike/>', t('13:00'))}${run('<w:dstrike w:val="true"/>', t('13:15'))}${run('<w:strike w:val="0"/>', t('12:30'))}<w:r>${t(', классы 1')}<w:noBreakHyphen/>${t('3')}</w:r></w:p>`)), 'Забрать в 12:30, классы 1-3');
+  assert.equal(await text(word(`<w:p><w:pPr><w:rPr><w:strike/></w:rPr></w:pPr>${run('', t('Забрать в '))}${run('<w:b/><w:strike/>', t('13:00'))}${run('<w:dstrike w:val="true"/>', t('13:15'))}${run('<w:vanish/>', t('служебное'))}${run('<w:strike/><w:vanish w:val="0"/>', t('13:30'))}${run('<w:strike w:val="0"/><w:vanish w:val="false"/>', t('12:30'))}<w:r>${t(', классы 1')}<w:noBreakHyphen/>${t('3')}</w:r></w:p>`)), 'Забрать в 12:30, классы 1-3');
 });
 test('what was struck out, and the copy of a text box for older programs, are not read', async () => {
   const box = `<mc:AlternateContent><mc:Choice Requires="wps">${p('Рамка')}</mc:Choice><mc:Fallback>${p('Рамка')}</mc:Fallback></mc:AlternateContent>`;
@@ -269,7 +269,7 @@ test('Word files say nothing about a model that refuses everything, and cost no 
   }
 });
 test('what was read of a document is kept too when the model hangs at the last attempt', async () => {
-  const answers: (string | Error)[] = ['один', bad, 'три', 'один', bad, 'три', 'другой', timeout];
+  const answers: (string | Error)[] = ['один', bad, 'три', bad, 'один', 'другой', timeout, timeout];
   const { env, add, of, tick } = shelf({ pdf: three, other: pdf(notice) }, async () => { const answer = answers.shift()!; if (answer instanceof Error) throw answer; return answer; });
   add('pdf', now); await tick(now); await tick(now + 10 * minute);
   add('other', now + 11 * minute); await tick(now + 11 * minute); assert.equal(of('other').state, 'read');
@@ -278,29 +278,34 @@ test('what was read of a document is kept too when the model hangs at the last a
   assert.equal(answers.length, 0); env.store.close();
 });
 test('a page made out once is kept, whichever fails later, and the model is known to be back', async () => {
-  // The second page never comes, and the third not the last time. Before that nobody answers.
-  const answers: (string | Error)[] = [away, 'один', timeout, 'завтра', 'один', bad, 'завтра', 'один', timeout, timeout];
+  // The second page never comes, and the third not the first time. Before that nobody answers.
+  const answers: (string | Error)[] = [away, 'один', timeout, bad, timeout, 'один', 'завтра', timeout, 'один'];
   const { env, add, of, tick, error } = shelf({ pdf: three }, async () => { const answer = answers.shift()!; if (answer instanceof Error) throw answer; return answer; });
   add('pdf', now); await tick(now); assert.ok(error());
   await tick(now + 20 * minute); assert.equal(error(), null);
   await tick(now + 60 * minute); assert.equal(of('pdf').state, 'waiting');
   await tick(now + 120 * minute);
-  assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nзавтра`); env.store.close();
-  // A page read before nobody answered any more is kept, and is not lost to a photo seen in it later.
-  const cut = reading('один', away, '', 'два', 'три');
+  assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nодин\n\n${LOST}\n\nзавтра`); assert.equal(answers.length, 0); env.store.close();
+  // A page read before nobody answered any more is kept, and not asked about again.
+  const cut = reading('один', away, 'два', 'три');
   await assert.rejects(cut.model.read(three, yes), ModelUnavailable);
   assert.equal(await cut.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
   // So is one read before WhatsApp was cut off.
-  const off = reading('один', bad, 'два', 'три');
+  const off = reading('', 'два', 'три'), numbered = pdf('BT /F1 12 Tf 300 20 Td (1) Tj ET', { pages: 3 });
   let asked = 0;
-  assert.equal(await off.model.read(three, () => asked++ < 1), undefined);
-  assert.equal(await off.model.read(three, yes), `${PAGES}\nодин\n\nдва\n\nтри`);
-  // Nothing new was said, so nothing shows that the model is back.
+  assert.equal(await off.model.read(numbered, () => asked++ < 1), undefined);
+  assert.equal(await off.model.read(numbered, yes), `${PAGES}\nдва\n\nтри`);
+  // One made out before shows whether the model is there. When that fails too, it is asked about no more.
   const useless = reading('один', bad, bad, bad, bad, bad);
   await assert.rejects(useless.model.read(three, yes), PartlyRead);
   await assert.rejects(useless.model.read(three, yes), (e: unknown) => e === bad);
+  assert.equal(useless.sent.length, 6);
+  const hung = reading('один', bad, bad, timeout, timeout);
+  await assert.rejects(hung.model.read(three, yes), PartlyRead);
+  await assert.rejects(hung.model.read(three, yes), (e: unknown) => e === timeout);
+  assert.equal(hung.sent.length, 5);
   // When every page came at one time or another, nothing is missing.
-  const parts = reading('один', bad, 'три', 'другой', bad, 'раз', bad, 'два', 'три');
+  const parts = reading('один', bad, 'три', 'другой', bad, 'раз', 'два');
   await assert.rejects(parts.model.read(three, yes), PartlyRead);
   await assert.rejects(parts.model.read(pdf(notice, { pages: 2 }), yes), PartlyRead);
   assert.equal(await parts.model.read(pdf(notice), yes), `${PAGES}\nраз`);
@@ -308,11 +313,12 @@ test('a page made out once is kept, whichever fails later, and the model is know
 });
 test('a document with a page that keeps failing is tried three times, and the rest of it kept', async () => {
   let asked = 0;
-  const { env, add, of, tick, error } = shelf({ pdf: three }, async () => { if (++asked % 3 === 2) throw bad; return 'слова'; });
+  const { env, add, of, tick, error } = shelf({ pdf: three }, async () => { if ([2, 4, 6].includes(++asked)) throw bad; return 'слова'; });
   add('pdf', now);
   for (const [after, state] of [[0, 'waiting'], [10, 'waiting'], [30, 'read']] as const) { await tick(now + after * minute); assert.equal(of('pdf').state, state); }
   assert.equal(of('pdf').text, `[Документ: pdf; его текст:]\n${PAGES}\nслова\n\n${LOST}\n\nслова`);
-  assert.deepEqual([asked, error()], [9, null]); env.store.close();
+  // Twice one page more, to know that the model is there.
+  assert.deepEqual([asked, error()], [7, null]); env.store.close();
 });
 
 const mediaKey = Buffer.alloc(32, 7), DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
