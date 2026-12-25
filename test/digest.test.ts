@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attachedLine, digestParts, period, plainText, type DigestView } from '../src/digest.js';
-import { DELETED } from '../src/db.js';
+import { DELETED, UNREAD_PICTURE } from '../src/db.js';
 import { Telegram } from '../src/telegram.js';
 import { Scheduler } from '../src/scheduler.js';
 import { fixture, group, now, setup } from './helpers.js';
 
 const timezone = 'Asia/Jerusalem';
 const view = (extra: Partial<DigestView> = {}): DigestView => ({ from: Date.parse('2026-12-23T20:00:00+02:00'), to: Date.parse('2026-12-24T20:01:00+02:00'), timezone, empty: false, actions: [], groups: [], attached: [], ...extra });
-const none = { videos: 0, people: 0, images: 0, documents: 0, voices: 0 };
+const none = { videos: 0, people: 0, albums: 0, images: 0, documents: 0, voices: 0 };
 const one = (v: DigestView) => { const parts = digestParts(v); assert.equal(parts.length, 1); return parts[0]!; };
 
 test('a digest is named by the days it tells about', () => {
@@ -58,6 +58,7 @@ test('videos and photos of people are mentioned, and only the rest was not read'
   const about = { group: 'Класс', children: [] };
   assert.equal(attachedLine({ ...about, ...none, videos: 2, people: 5 }), '2 видео, 5 фото с людьми');
   assert.equal(attachedLine({ ...about, ...none, images: 1, documents: 2, voices: 5 }), 'не прочитано: 1 картинка, 2 документа, 5 голосовых');
+  assert.equal(attachedLine({ ...about, ...none, people: 1, albums: 2 }), '1 фото с людьми, 2 документа с фото людей');
   assert.equal(attachedLine({ ...about, ...none, people: 1, voices: 1 }), '1 фото с людьми; не прочитано: 1 голосовое');
 });
 test('a long digest is cut between blocks, and its list goes on counting', () => {
@@ -80,11 +81,18 @@ test('a long digest is cut between blocks, and its list goes on counting', () =>
 });
 test('people are counted by group, and a quiet day says so', async () => {
   const { service, store } = setup({ digest: async () => ({ actions: [], groups: [] }) });
-  service.ingest([fixture('photo', { kind: 'image', attachment: '{}' }), fixture('clip', { kind: 'video' }), fixture('voice', { kind: 'audio' })]);
-  assert.ok(store.finishAttachment(store.messages(0, now, [group]).find(m => m.external_id === 'photo')!.id, 'people'));
+  service.ingest([fixture('photo', { kind: 'image', attachment: '{}' }), fixture('album', { kind: 'document', attachment: '{}' }), fixture('clip', { kind: 'video' }), fixture('voice', { kind: 'audio' })]);
+  for (const m of store.messages(0, now, [group])) if (['photo', 'album'].includes(m.external_id)) assert.ok(store.finishAttachment(m.id, 'people'));
   service.ingest([fixture('gone', { kind: 'video' })]);
   store.db.prepare('UPDATE messages SET text=? WHERE external_id=?').run(DELETED, 'gone');
-  assert.match((await service.summarize(now - 3600000, now)).text, /Ничего важного\.\n\n📎 Ребёнок · Класс — 1 видео, 1 фото с людьми; не прочитано: 1 голосовое$/);
+  assert.match((await service.summarize(now - 3600000, now)).text, /Ничего важного\.\n\n📎 Ребёнок · Класс — 1 видео, 1 фото с людьми, 1 документ с фото людей; не прочитано: 1 голосовое$/);
+  store.close();
+});
+test('a group where nothing but photos of people was sent still has its line', async () => {
+  const { service, store } = setup({ analyze: async () => assert.fail('there is nothing to read'), digest: async () => assert.fail('there is nothing to tell') });
+  service.ingest([fixture('photo', { kind: 'image', text: UNREAD_PICTURE, attachment: '{}' }), fixture('another', { kind: 'image', text: UNREAD_PICTURE, attachment: '{}' })]);
+  for (const m of store.messages(0, now, [group])) assert.ok(store.finishAttachment(m.id, 'people'));
+  assert.match((await service.summarize(now - 3600000, now)).text, /Ничего важного\.\n\n📎 Ребёнок · Класс — 2 фото с людьми$/);
   store.close();
 });
 

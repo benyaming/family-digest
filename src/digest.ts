@@ -1,8 +1,8 @@
 import { DateTime } from 'luxon';
 import { escapeHtml } from './menu.js';
 
-/** What was sent in a group beside text, and not told: how many of each kind. */
-export interface Attached { group: string; children: string[]; videos: number; people: number; images: number; documents: number; voices: number }
+/** What was sent in a group beside text, and not told: how many of each kind. Albums are documents of nothing but photos of people. */
+export interface Attached { group: string; children: string[]; videos: number; people: number; albums: number; images: number; documents: number; voices: number }
 export interface DigestView {
   from: number; to: number; timezone: string; empty: boolean;
   actions: { who: string | null; text: string }[];
@@ -82,7 +82,8 @@ const plural = new Intl.PluralRules('ru');
 const count = (n: number, one: string, few: string, many: string) => n ? [`${n} ${{ one, few }[plural.select(n) as 'one' | 'few'] ?? many}`] : [];
 /** Videos and photos of people are only mentioned; the rest should have been read and was not. */
 export function attachedLine(a: Attached): string {
-  const seen = [...count(a.videos, 'видео', 'видео', 'видео'), ...count(a.people, 'фото с людьми', 'фото с людьми', 'фото с людьми')];
+  const seen = [...count(a.videos, 'видео', 'видео', 'видео'), ...count(a.people, 'фото с людьми', 'фото с людьми', 'фото с людьми'),
+    ...count(a.albums, 'документ с фото людей', 'документа с фото людей', 'документов с фото людей')];
   const unread = [...count(a.images, 'картинка', 'картинки', 'картинок'), ...count(a.documents, 'документ', 'документа', 'документов'),
     ...count(a.voices, 'голосовое', 'голосовых', 'голосовых')];
   return [seen.join(', '), unread.length ? `не прочитано: ${unread.join(', ')}` : ''].filter(Boolean).join('; ');
