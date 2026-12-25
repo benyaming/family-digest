@@ -1,9 +1,9 @@
-import { hash, PEOPLE_PHOTO, Store } from './db.js';
+import { DELETED, hash, PEOPLE_PHOTO, Store } from './db.js';
 import type { Config, Group } from './config.js';
+import { digestParts, plainText, type Attached, type DigestPart } from './digest.js';
 import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
 
-const UNREAD = ['image', 'video', 'document', 'audio'];
 /** How long a chat waits for an attachment: the time to read a dozen pictures or one long PDF, and not enough to miss a call to come at once. */
 const ATTACHMENT_WAIT = 5 * 60000;
 /** A message that changed under its analysis while the model was running. */
@@ -44,7 +44,7 @@ export class FamilyService {
   /** Pending messages the model failed on: in which wording, how often, and when to try again. */
   private failed = new Map<string, { revision: number; count: number; retryAt: number }>();
   private faults(message: Message) { const known = this.failed.get(message.id); return known?.revision === message.revision ? known : undefined; }
-  private summaries = new Map<string, Promise<{ text: string; messageCount: number; from: number; to: number }>>();
+  private summaries = new Map<string, Promise<{ text: string; parts: DigestPart[]; messageCount: number; from: number; to: number }>>();
   /** `digestModel` writes the digests and answers the parents' questions; everything else is for `model`. */
   constructor(public store: Store, public config: Config, public model: Model, public recipients: string[] = [], private digestModel: Model = model) {}
   // Selection lives in the database, not config.json: the file is mounted read-only and
@@ -171,7 +171,6 @@ export class FamilyService {
     const groups = this.selectGroups(filter);
     const messages = this.store.messages(from, to, groups.map(g => g.id), this.config.maxSummaryMessages + 1, after, readAfter);
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
-    const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
     const read: { id: string; note: DigestGroup }[] = [];
     for (const group of groups) {
       const selected = messages.filter(m => m.chat_id === group.id && m.text !== PEOPLE_PHOTO);
@@ -195,20 +194,21 @@ export class FamilyService {
       }
       read.push({ id: group.id, note });
     }
-    const parts = [`Сводка · ${date(Math.min(from, messages[0]?.timestamp ?? from))} — ${date(to)}`];
-    if (!messages.length) parts.push('За этот период в сохранённой истории сообщений нет.');
-    else {
-      // A group turned off while the others were being read is left out from here on.
-      const notes = read.filter(r => this.chatIds.includes(r.id)).map(r => r.note);
-      const digest = notes.length ? await this.digestModel.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
-      if (digest.actions.length) parts.push('\nСделать', ...digest.actions.map(a => `☐ ${a.who ? `${a.who}: ` : ''}${a.text}`));
-      const told = digest.groups.filter(g => notes[g.group - 1]);
-      if (told.length) parts.push('\nВ группах', ...told.map(g => `• ${notes[g.group - 1]!.group}: ${g.summary}`));
-      if (!digest.actions.length && !told.length) parts.push('Ничего важного.');
-      const unread = messages.filter(m => UNREAD.includes(m.kind) && m.attachment !== 'read' && m.attachment !== 'wordless').length;
-      if (unread) parts.push(`\nВложений не прочитано: ${unread}`);
-    }
-    return { text: parts.join('\n'), messageCount: messages.length, from, to };
+    // A group turned off while the others were being read is left out from here on.
+    const followed = read.filter(r => this.chatIds.includes(r.id)), notes = followed.map(r => r.note);
+    const digest = notes.length ? await this.digestModel.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
+    const parts = digestParts({
+      from: Math.min(from, messages[0]?.timestamp ?? from), to, timezone: this.config.timezone, empty: !messages.length, actions: digest.actions,
+      groups: digest.groups.flatMap(({ group, summary }) => { const note = notes[group - 1]; return note ? [{ group: note.group, children: note.children, summary }] : []; }),
+      attached: followed.map(({ id, note }) => this.attached(note, messages.filter(m => m.chat_id === id))).filter(a => a.videos + a.people + a.images + a.documents + a.voices),
+    });
+    return { text: plainText(parts), parts, messageCount: messages.length, from, to };
+  }
+  /** What the digest only mentions: videos and photos of people, which are not read, and what should have been and was not. */
+  private attached({ group, children }: DigestGroup, messages: Message[]): Attached {
+    const unread = messages.filter(m => m.text !== DELETED && m.attachment !== 'read' && m.attachment !== 'wordless');
+    const of = (kind: string) => unread.filter(m => m.kind === kind && m.attachment !== 'people').length;
+    return { group, children, videos: of('video'), people: unread.filter(m => m.attachment === 'people').length, images: of('image'), documents: of('document'), voices: of('audio') };
   }
   /** What is still to be read, in the order it was said. What has become too old for that is settled. */
   private waiting(now: number) {

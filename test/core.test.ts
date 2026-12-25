@@ -921,7 +921,7 @@ test('a version 6 database drops the alerts table and keeps its messages and que
     assert.equal(store.pending([group])[0]!.edited_at, null);
     assert.ok((store.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[]).some(c => c.name === 'event_id'));
     assert.equal(store.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='alerts'").get()!.n, 0);
-    assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 7);
+    assert.equal(store.db.prepare('PRAGMA user_version').get()!.user_version, 8);
     store.close();
   } finally { rmSync(dir, { recursive: true }); }
 });
@@ -942,12 +942,12 @@ test('the digest lists actions and groups without message ids, and counts only u
   const { service, store } = setup();
   service.ingest([fixture('a', { historical: true })]);
   const plain = (await service.summarize(now - 3600000, now)).text;
-  assert.match(plain, /Сделать\n☐ Подготовиться к экскурсии/);
-  assert.match(plain, /В группах\n• Класс: Завтра экскурсия\./);
-  assert.doesNotMatch(plain, /Вложений/);
+  assert.match(plain, /Сделать\n1\. Подготовиться к экскурсии/);
+  assert.match(plain, /В группах\n• Ребёнок · Класс: Завтра экскурсия\./);
+  assert.doesNotMatch(plain, /📎/);
   service.ingest([fixture('photo', { historical: true, kind: 'image' }), fixture('voice', { historical: true, kind: 'audio' })]);
   const unread = (await service.summarize(now - 3600000, now)).text;
-  assert.match(unread, /Вложений не прочитано: 2/);
+  assert.match(unread, /📎 Ребёнок · Класс — не прочитано: 1 картинка, 1 голосовое/);
   for (const m of store.messages(0, now, [group])) assert.ok(!unread.includes(m.id));
   store.close();
 });
@@ -1143,7 +1143,7 @@ test('a group turned off while a digest is being written is not sent again', asy
     }, { ...twoChildren, chunkCharacters: 4000 });
     service.ingest([fixture('a', { timestamp: now - 50000 }), fixture('b', { chatId: second, timestamp: now - 40000, text: 'א'.repeat(6000) })]);
     const { text } = await service.summarize(now - 3600000, now);
-    if (off.length === 1) { assert.deepEqual(digested, ['Сад']); assert.match(text, /• Сад: Итог\./); assert.equal(read.length, 3); }
+    if (off.length === 1) { assert.deepEqual(digested, ['Сад']); assert.match(text, /· Сад: Итог\./); assert.equal(read.length, 3); }
     else { assert.equal(digested, undefined, 'nothing is left to ask about'); assert.match(text, /Ничего важного/); assert.equal(read.length, 2); }
     store.close();
   }

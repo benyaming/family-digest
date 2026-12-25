@@ -284,7 +284,7 @@ export class Menu {
       // A digest can run past any single message, and the end of it is where the later
       // groups sit. Send it through the splitting queue rather than cutting it to fit here:
       // losing a pickup change off the bottom is the exact failure this app exists to avoid.
-      this.store.enqueue(`summary:${to}`, chatId, result.text, false, true);
+      this.store.enqueueRich(`summary:${to}`, chatId, result.parts, false, true);
       return screen(`Сводка за сутки · сообщений: ${result.messageCount}\n\nОтправляю её следующим сообщением.`, [[back('home')]]);
     } catch {
       return screen('Не удалось собрать сводку. Проверьте состояние и настройки модели.', [[{ text: '⚙️ Состояние', callback_data: 'status' }], [back('home')]]);

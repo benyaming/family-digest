@@ -101,7 +101,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
         urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT, event_id INTEGER
+        attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, photo TEXT, markup TEXT, parse_mode TEXT, event_id INTEGER, rich TEXT
       );
     `);
     // One transaction for schema, data and version together. Three autocommitted steps meant
@@ -139,6 +139,13 @@ export class Store {
         // Superseded by events. It held a title and a hash, too little to seed an event from.
         this.db.exec('DROP TABLE IF EXISTS alerts');
         this.db.exec('PRAGMA user_version=7');
+      });
+    }
+    if (version < 8) {
+      this.transaction(() => {
+        const outboxColumns = this.db.prepare('PRAGMA table_info(outbox)').all() as { name: string }[];
+        if (!outboxColumns.some(c => c.name === 'rich')) this.db.exec('ALTER TABLE outbox ADD COLUMN rich TEXT');
+        this.db.exec('PRAGMA user_version=8');
       });
     }
   }
@@ -351,6 +358,13 @@ export class Store {
     for (const [part, piece] of splitText(text || 'Нет новых сообщений.').entries()) {
       this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,parse_mode,event_id) VALUES(?,?,?,?,?,?,?,?)`)
         .run(hash(`${key}\0${chatId}\0${part}`), chatId, piece, +silent, +urgent, now, parseMode ?? null, eventId ?? null);
+    }
+  }
+  /** Queues rich messages. `plain` fits one ordinary message, and is sent if Telegram refuses the rich one. */
+  enqueueRich(key: string, chatId: string, parts: { html: string; plain: string }[], silent = false, urgent = false, now = Date.now()) {
+    for (const [part, { html, plain }] of parts.entries()) {
+      this.db.prepare(`INSERT OR IGNORE INTO outbox(id,chat_id,text,silent,urgent,created_at,rich) VALUES(?,?,?,?,?,?,?)`)
+        .run(hash(`${key}\0${chatId}\0${part}`), chatId, plain, +silent, +urgent, now, html);
     }
   }
   /** Takes back a one-part message that has not been sent yet. */

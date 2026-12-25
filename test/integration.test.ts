@@ -464,7 +464,7 @@ test('an outbox created before the photo column still opens and delivers', () =>
     store.close();
     store = new Store(path);
     assert.equal(store.stats().pendingDelivery, 1);
-    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 7);
+    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 8);
     store.enqueuePhoto('qr', '111', Buffer.from('png').toString('base64'), 'подпись');
     store.enqueueMenu('menu', '111', 'меню', { inline_keyboard: [] }, Date.now(), 'HTML');
     store.enqueue('code', '111', '<code>ABCD</code>', false, true, Date.now(), 'HTML');
@@ -651,7 +651,7 @@ test('the command menu is published per scope and never advertises a dead or mis
   assert.deepEqual(calls.map(c => c.body.scope.type).slice(0, 2), ['all_private_chats', 'all_group_chats']);
   const group = calls[1]!.body.commands.map((c: any) => `/${c.command}`);
   // Nothing offered in the group may be a command the group refuses.
-  for (const cmd of group) assert.doesNotMatch(await bot.command(cmd, '111', false), /в личном чате/, `${cmd} is advertised in groups but refused there`);
+  for (const cmd of group) assert.doesNotMatch(JSON.stringify(await bot.command(cmd, '111', false)), /в личном чате/, `${cmd} is advertised in groups but refused there`);
   // Every advertised command must actually exist.
   for (const direct of [true, false]) {
     for (const cmd of Telegram.advertised(direct)) {
@@ -714,7 +714,7 @@ test('the pairing code is sent as tap-to-copy monospace, and ordinary replies st
   await bot.deliver();
   assert.equal(sent.at(-1)!.body.parse_mode, 'HTML');
   assert.match(sent.at(-1)!.body.text, /<code>ABCD1234<\/code>/);
-  // A digest could contain < or &; it must never be sent as HTML.
+  // Plain text could contain < or &; it must never be sent as HTML.
   store.enqueue('digest', '111', 'Сводка: 5 < 10 & «тест»', false, true);
   await bot.deliver();
   const digest = sent.at(-1)!.body;
