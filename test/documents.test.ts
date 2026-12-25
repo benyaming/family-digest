@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { crc32, deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
-import { AttachmentReader, attachmentSource, DocumentModel, PartlyRead, pictureType, Unasked } from '../src/attachments.js';
+import { AttachmentReader, attachmentSource, Checked, DocumentModel, PartlyRead, PEOPLE, PictureModel, pictureType, Unasked } from '../src/attachments.js';
 import { DELETED, UNREAD_DOCUMENT } from '../src/db.js';
 import { MAX_PAGES, unpackDocument } from '../src/documents.js';
 import { AttachmentRefused, ModelUnavailable } from '../src/types.js';
@@ -220,7 +220,7 @@ test('a file that is damaged or something else is refused', { timeout: 60000 }, 
   ] as const) await assert.rejects(unpackDocument(file), refused(reason), name);
 });
 
-const reading = (...answers: (string | undefined | Error)[]) => {
+const reading = (...answers: (string | undefined | Error | typeof PEOPLE)[]) => {
   const sent: Buffer[] = [], words: string[] = [];
   return { sent, words, model: new DocumentModel({ readPage: async (page, held) => { sent.push(page); words.push(held); const answer = answers[sent.length - 1]; if (answer instanceof Error) throw answer; return answer; } }) };
 };
@@ -262,6 +262,41 @@ test('what was read is not lost with a page that fails, unless nobody answers', 
   await assert.rejects(hangs.model.read(pdf(notice, { pages: 10 }), yes), PartlyRead);
   assert.equal(hangs.sent.length, 3);
 });
+test('a page with people on it leaves a line saying so, and a document of nothing else is a photo of people', async () => {
+  const line = '[На этой странице фотография людей, она не прочитана]', numbered = pdf('BT /F1 12 Tf 300 20 Td (1) Tj ET', { pages: 3 });
+  for (const [answers, said] of [[['один', PEOPLE, 'три'], `${PAGES}\nодин\n\n${line}\n\nтри`], [[PEOPLE, PEOPLE, PEOPLE], PEOPLE], [['', PEOPLE, ''], PEOPLE], [[PEOPLE, undefined, ''], `${PAGES}\n${line}\n\n${LOST}`]] as const) {
+    assert.equal(await reading(...answers).model.read(numbered, yes), said);
+  }
+  const more = await reading(...Array(MAX_PAGES).fill(PEOPLE)).model.read(pdf(notice, { pages: 24 }), yes);
+  // Nothing was read, so it says nothing about whether the model can.
+  assert.ok(more instanceof Checked && more.text!.endsWith(`${line}\n\n[Прочитаны только первые 10 страниц из 24]`));
+  // Such a page is never shown again to see whether the model is there.
+  const failing = reading(PEOPLE, bad, bad, bad, bad, bad);
+  await assert.rejects(failing.model.read(three, yes), (e: unknown) => e instanceof PartlyRead && e.text === `${PAGES}\n${line}\n\n${LOST}\n\n${LOST}`);
+  await assert.rejects(failing.model.read(three, yes), (e: unknown) => e === bad);
+  assert.equal(failing.sent.length, 6);
+});
+test('no page is shown to the model again once it was made out, to be judged otherwise', async () => {
+  const { model, sent } = reading('один', bad, bad, bad, '', bad);
+  await assert.rejects(model.read(three, yes), PartlyRead);
+  await assert.rejects(model.read(three, yes), (e: unknown) => e instanceof PartlyRead && e.text === `${PAGES}\nодин\n\n${LOST}\n\n${LOST}`);
+  // The fifth is an empty one, which only shows that the model is there.
+  assert.equal(sent.length, 6); assert.ok(sent[4]!.length < 2000 && !sent.some((page, i) => i !== 4 && page.equals(sent[4]!)));
+});
+test('documents of photos do not speak against one that cannot be read while nothing can', async () => {
+  let photos = false, asked = 0;
+  const request = (async (_url: unknown, init: RequestInit) => {
+    if (!(init.body as string).includes('{\\"people\\":')) return new Response('', { status: 400 });
+    return photos && ++asked % 2 === 0 ? new Response('', { status: 400 }) : Response.json({ choices: [{ message: { content: `{"people":"${photos ? 'yes' : 'no'}"}` }, finish_reason: 'stop' }] });
+  }) as typeof fetch;
+  const env = setup(); env.store.set('wa:status', 'connected');
+  const add = (name: string, at: number) => env.store.insert(fixture(name, { kind: 'document', text: `[Документ: ${name}${UNREAD_DOCUMENT}`, attachment: name }), at);
+  const reader = new AttachmentReader(env.service, 'document', new DocumentModel(new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey: '' }, request)), undefined,
+    async source => { photos = source !== 'good'; return pdf(notice, { pages: photos ? 2 : 1 }); });
+  add('good', now);
+  for (let i = 0; i < 4; i++) { const at = now + i * 60 * minute; add(`photos${i}`, at); await reader.tick(() => at); await reader.tick(() => at + 20 * minute); }
+  assert.equal(env.store.db.prepare("SELECT state FROM attachments a JOIN messages m ON m.id=a.message_id WHERE external_id='good'").get()!.state, 'waiting'); env.store.close();
+});
 test('a document no longer wanted is not read any further, and the model is not asked without need', async () => {
   const { model, sent } = reading('один', 'два', 'три');
   assert.equal(await model.read(three, () => sent.length < 1), undefined);
@@ -273,7 +308,7 @@ test('a document no longer wanted is not read any further, and the model is not 
 });
 const minute = 60000;
 /** Documents in a chat and a reader that finds them by name. */
-function shelf(files: Record<string, Buffer>, readPage: () => Promise<string | undefined>) {
+function shelf(files: Record<string, Buffer>, readPage: () => Promise<string | undefined | typeof PEOPLE>) {
   const env = setup(); env.store.set('wa:status', 'connected');
   const add = (name: string, at: number) => env.store.insert(fixture(name, { kind: 'document', text: `[Документ: ${name}${UNREAD_DOCUMENT}`, attachment: name }), at);
   const reader = new AttachmentReader(env.service, 'document', new DocumentModel({ readPage }), undefined, async source => files[source]!);
@@ -363,7 +398,7 @@ test('only PDF and Word files are fetched, judged by type or name', () => {
 test('a document that was read says so under its name, also after its caption is edited', async () => {
   const said = (caption?: string) => extractText({ documentMessage: { fileName: 'Список.docx', caption } })!.text;
   assert.equal(said('Вот'), `Вот\n[Документ: Список.docx${UNREAD_DOCUMENT}`);
-  for (const [answer, told] of [['Сбор в 8:00', '[Документ: Список.docx; его текст:]\nСбор в 8:00'], ['', '[Документ: Список.docx; в нём нет текста]']] as const) {
+  for (const [answer, told] of [['Сбор в 8:00', '[Документ: Список.docx; его текст:]\nСбор в 8:00'], ['', '[Документ: Список.docx; в нём нет текста]'], [PEOPLE, '[Документ: Список.docx; в нём фотографии людей, не прочитаны]']] as const) {
     const env = setup(); env.store.set('wa:status', 'connected');
     env.store.insert(fixture('a', { kind: 'document', text: said('Вот'), attachment: 'source' }), now);
     const of = () => env.store.db.prepare("SELECT text FROM messages WHERE external_id='a'").get()!.text, chat = fixture('a').chatId;
