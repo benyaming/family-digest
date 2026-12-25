@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
 import { Menu, escapeHtml, type Pending } from './menu.js';
+import type { DigestPart } from './digest.js';
 import { ReplyError } from './types.js';
 import type { Env } from './config.js';
 import { FamilyService, isQuiet } from './service.js';
@@ -32,7 +33,7 @@ export interface WhatsAppControl {
 }
 export class Telegram {
   // Anything that changes configuration is refused outside a parent's private chat.
-  // Commands that build their own markup; every other reply is sent as plain text.
+  // Commands whose text is HTML. A digest is a rich message, escaped in digest.ts, and every other reply is plain text.
   private static html = new Set(['/link']);
   // Stands in for the screen a slow button press is about to produce, and is replaced by it.
   private static waiting = '⏳ Секунду…';
@@ -152,7 +153,7 @@ export class Telegram {
     // bot directly without their DM being listed as a broadcast destination.
     return Telegram.direct(chat, from) || this.env.telegramChats.includes(String(chat.id));
   }
-  async command(text: string, chatId = '', direct = true): Promise<string> {
+  async command(text: string, chatId = '', direct = true): Promise<string | DigestPart[]> {
     const [raw = '', ...words] = text.trim().split(/\s+/);
     const cmd = raw.split('@')[0]!.toLowerCase(), args = words.join(' ');
     const service = this.service, store = service.store;
@@ -161,7 +162,7 @@ export class Telegram {
       case '/help': return 'Семейный помощник\n/link +9725XXXXXXXX — подключить WhatsApp кодом\n/link qr — подключить по QR-коду\n/kids — дети и их группы\n/kid add Имя — добавить ребёнка\n/kid Имя описание — контекст ребёнка\n/chats — группы: отслеживаемые и доступные\n/watch N Имя [комментарий] — привязать группу к ребёнку\n/note N текст — комментарий к группе\n/confirm — подтвердить факты из комментария\n/unwatch N — перестать\n/unlink — отвязать WhatsApp\n/summary 24h [группа] — сводка\n/ask Когда экскурсия? — вопрос по истории\n/search טיול — поиск оригиналов\n/memory — подтверждённые факты\n/candidates — предложенные факты\n/remember ключ = факт — сохранить/подтвердить\n/forget ключ — удалить факт\n/topics [слово] — обсуждавшиеся темы\n/status — состояние\nМожно задавать вопросы обычным текстом на русском.';
       case '/summary': {
         const hours = durationHours(words[0]), to = Date.now();
-        return (await service.summarize(to - hours * 3600000, to, words.slice(1).join(' ') || undefined)).text;
+        return (await service.summarize(to - hours * 3600000, to, words.slice(1).join(' ') || undefined)).parts;
       }
       case '/search': {
         if (!args) return 'Пример: /search טיול';
@@ -454,7 +455,7 @@ export class Telegram {
         });
         return;
       }
-      let reply: string;
+      let reply: string | DigestPart[];
       const stop = this.working(chatId);
       try { reply = await this.command(text, chatId, direct); }
       catch (e) {
@@ -467,7 +468,8 @@ export class Telegram {
       }
       finally { await stop(); }
       store.transaction(() => {
-        store.enqueue(`reply:${update.update_id}`, chatId, reply, false, true, Date.now(),
+        if (typeof reply !== 'string') store.enqueueRich(`reply:${update.update_id}`, chatId, reply, false, true);
+        else store.enqueue(`reply:${update.update_id}`, chatId, reply, false, true, Date.now(),
           Telegram.html.has(text.trim().split(/\s+/)[0]!.split('@')[0]!.toLowerCase()) ? 'HTML' : undefined);
         store.set('telegram:offset', update.update_id + 1);
       });
@@ -532,15 +534,25 @@ export class Telegram {
           if (since < 1100) await delay(1100 - since);
           // A newer notice may have replaced this one while the pass was waiting.
           if (!db.prepare('SELECT 1 FROM outbox WHERE id=? AND sent_at IS NULL').get(String(row.id))) continue;
+          let note: string | null = null;
           if (row.photo) await this.sendPhoto(chatId, String(row.photo), String(row.text), !!row.silent, this.service.store);
           else if (row.markup) {
             const result = await this.call('sendMessage', { chat_id: chatId, text: row.text, reply_markup: JSON.parse(String(row.markup)),
               link_preview_options: { is_disabled: true }, ...(row.parse_mode ? { parse_mode: String(row.parse_mode) } : {}) }) as { message_id?: number };
             this.service.store.set(`menu:${chatId}`, result?.message_id ?? null);
           }
+          else if (row.rich) {
+            try { await this.call('sendRichMessage', { chat_id: chatId, disable_notification: !!row.silent, rich_message: { html: row.rich } }); }
+            catch (e) {
+              // A digest that is not pretty is better than none.
+              if (!(e instanceof TelegramError && [400, 404].includes(e.code))) throw e;
+              await this.call('sendMessage', { chat_id: chatId, text: row.text, disable_notification: !!row.silent, link_preview_options: { is_disabled: true } });
+              note = `Rich message refused (${e.code} ${e.description}), sent as plain text`;
+            }
+          }
           else await this.call('sendMessage', { chat_id: chatId, text: row.text, disable_notification: !!row.silent, link_preview_options: { is_disabled: true },
             ...(row.parse_mode ? { parse_mode: String(row.parse_mode) } : {}) });
-          db.prepare('UPDATE outbox SET sent_at=?,last_error=NULL WHERE id=?').run(now, String(row.id));
+          db.prepare('UPDATE outbox SET sent_at=?,last_error=? WHERE id=?').run(now, note, String(row.id));
           this.lastSend = Date.now();
           this.delivered.set(chatId, (this.delivered.get(chatId) ?? 0) + 1);
         } catch (e) {

@@ -366,7 +366,7 @@ test('every message is in exactly one digest, however late it arrives', async ()
   }
   const digests = texts(service);
   assert.equal(digests.length, 3, 'and none for a period without any');
-  assert.match(digests[1]!, /^Сводка · 07\.09\.2026, 17:00 — 09\.09\.2026, 20:00/, 'the period starts with the oldest of them');
+  assert.match(digests[1]!, /^Сводка за 7–9 сентября\n/, 'the period starts with the oldest of them');
   store.close();
 });
 test('the first digest after an upgrade includes what arrives late', async () => {

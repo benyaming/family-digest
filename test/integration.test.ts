@@ -46,6 +46,15 @@ test('API authenticates all private routes, validates input, and forces imports 
     const put = await app.inject({ method: 'PUT', url: '/memory', headers, payload: { key: 'class', value: '2А' } }); assert.equal(put.statusCode, 200);
   } finally { await app.close(); store.close(); }
 });
+test('API returns a digest as plain text, without what is meant for Telegram', async () => {
+  const { service, store } = setup({}, { groups: [{ id: group, name: 'כיתה א', children: [] }] });
+  service.ingest([fixture('a')]); const app = buildApi(service, token);
+  try {
+    const response = await app.inject({ method: 'POST', url: '/summary', headers: { authorization: `Bearer ${token}` }, payload: { from: '2026-09-07T00:00:00Z', to: '2026-09-08T00:00:00Z' } });
+    assert.deepEqual(Object.keys(response.json()).sort(), ['from', 'messageCount', 'text', 'to']);
+    assert.match(response.json().text, /\n• כיתה א: Завтра экскурсия\.$/);
+  } finally { await app.close(); store.close(); }
+});
 test('API never echoes provider secrets or raw model failure details', async () => {
   const { service, store } = setup({ analyze: async () => { throw new Error('secret-api-key and child details'); } });
   service.ingest([fixture('a')]); const app = buildApi(service, token);
@@ -464,7 +473,7 @@ test('an outbox created before the photo column still opens and delivers', () =>
     store.close();
     store = new Store(path);
     assert.equal(store.stats().pendingDelivery, 1);
-    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 7);
+    assert.equal(Number((store.db.prepare('PRAGMA user_version').get() as any).user_version), 8);
     store.enqueuePhoto('qr', '111', Buffer.from('png').toString('base64'), 'подпись');
     store.enqueueMenu('menu', '111', 'меню', { inline_keyboard: [] }, Date.now(), 'HTML');
     store.enqueue('code', '111', '<code>ABCD</code>', false, true, Date.now(), 'HTML');
@@ -651,7 +660,7 @@ test('the command menu is published per scope and never advertises a dead or mis
   assert.deepEqual(calls.map(c => c.body.scope.type).slice(0, 2), ['all_private_chats', 'all_group_chats']);
   const group = calls[1]!.body.commands.map((c: any) => `/${c.command}`);
   // Nothing offered in the group may be a command the group refuses.
-  for (const cmd of group) assert.doesNotMatch(await bot.command(cmd, '111', false), /в личном чате/, `${cmd} is advertised in groups but refused there`);
+  for (const cmd of group) assert.doesNotMatch(JSON.stringify(await bot.command(cmd, '111', false)), /в личном чате/, `${cmd} is advertised in groups but refused there`);
   // Every advertised command must actually exist.
   for (const direct of [true, false]) {
     for (const cmd of Telegram.advertised(direct)) {
@@ -714,7 +723,7 @@ test('the pairing code is sent as tap-to-copy monospace, and ordinary replies st
   await bot.deliver();
   assert.equal(sent.at(-1)!.body.parse_mode, 'HTML');
   assert.match(sent.at(-1)!.body.text, /<code>ABCD1234<\/code>/);
-  // A digest could contain < or &; it must never be sent as HTML.
+  // Plain text could contain < or &; it must never be sent as HTML.
   store.enqueue('digest', '111', 'Сводка: 5 < 10 & «тест»', false, true);
   await bot.deliver();
   const digest = sent.at(-1)!.body;

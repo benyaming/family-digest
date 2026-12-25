@@ -394,7 +394,7 @@ test('a digest counts only the attachments that stayed unread', async () => {
     if (state) env.store.finishAttachment(id, state, state === 'read' ? words : '', now);
   }
   env.service.ingest([fixture('video', { kind: 'video', text: 'ролик' })]);
-  assert.match((await env.service.summarize(now - day, now)).text, /Вложений не прочитано: 5/);
+  assert.match((await env.service.summarize(now - day, now)).text, /📎 Ребёнок · Класс — 1 видео; не прочитано: 2 картинки, 2 голосовых$/);
   env.store.close();
 });
 test('an emergency heard late is not news once staff has answered it, and one said after the answer is', async () => {

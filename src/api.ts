@@ -44,7 +44,8 @@ export function buildApi(service: FamilyService, token: string, whatsapp?: Whats
   app.post('/summary', async request => {
     const body = z.object({ period: z.string().default('24h'), group: z.string().optional(), from: z.string().datetime({ offset: true }).optional(), to: z.string().datetime({ offset: true }).optional() }).parse(request.body || {});
     const to = body.to ? Date.parse(body.to) : Date.now();
-    return service.summarize(body.from ? Date.parse(body.from) : to - durationHours(body.period) * 3600000, to, body.group);
+    const { text, messageCount, from, to: until } = await service.summarize(body.from ? Date.parse(body.from) : to - durationHours(body.period) * 3600000, to, body.group);
+    return { text, messageCount, from, to: until };
   });
   app.get('/search', async request => {
     const q = z.object({ q: z.string().min(1).max(500), limit: z.coerce.number().int().min(1).max(100).default(30) }).parse(request.query);

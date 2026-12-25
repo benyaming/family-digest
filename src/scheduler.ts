@@ -49,7 +49,7 @@ export class Scheduler {
         try {
           const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo);
           store.transaction(() => {
-            if (summary.messageCount) for (const recipient of this.service.recipients) store.enqueue(`digest:${schedule.name}:${state.next}`, recipient, summary.text, true, false, now);
+            if (summary.messageCount) for (const recipient of this.service.recipients) store.enqueueRich(`digest:${schedule.name}:${state.next}`, recipient, summary.parts, true, false, now);
             store.set(key, { signature, next, from: now, seen, readUpTo, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, null);
           });
