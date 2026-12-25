@@ -145,7 +145,7 @@ function wordText(xml: string, hides: (style: string) => boolean) {
   return Math.max(text.length, size / 10) > MAX_WORD_CHARACTERS ? `${text.slice(0, MAX_WORD_CHARACTERS).trimEnd()}\n[Прочитано только начало документа]` : text;
 }
 /** Red, green, blue and an unused byte for each dot, as a PNG file. */
-function png(width: number, height: number, dots: Uint8Array) {
+export function png(width: number, height: number, dots: Uint8Array) {
   const rows = Buffer.alloc(height * (1 + width * 3));
   for (let y = 0, from = 0, to = 0; y < height; y++) {
     to++; // Every row starts with the filter it was packed with: none.

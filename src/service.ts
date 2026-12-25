@@ -1,4 +1,4 @@
-import { hash, Store } from './db.js';
+import { hash, PEOPLE_PHOTO, Store } from './db.js';
 import type { Config, Group } from './config.js';
 import { escapeHtml } from './menu.js';
 import { ModelUnavailable, ReplyError, saidAt, type Analysis, type DigestGroup, type FamilyEvent, type Finding, type IncomingMessage, type Message, type Model } from './types.js';
@@ -174,7 +174,7 @@ export class FamilyService {
     const date = (ts: number) => new Intl.DateTimeFormat('ru-RU', { timeZone: this.config.timezone, dateStyle: 'short', timeStyle: 'short' }).format(ts);
     const read: { id: string; note: DigestGroup }[] = [];
     for (const group of groups) {
-      const selected = messages.filter(m => m.chat_id === group.id);
+      const selected = messages.filter(m => m.chat_id === group.id && m.text !== PEOPLE_PHOTO);
       if (!selected.length) continue;
       const note: DigestGroup = { group: group.name, children: group.children, overviews: [], findings: [] };
       // What was said before the period is read by itself, with what was said since: a trip may
@@ -253,9 +253,9 @@ export class FamilyService {
           // Include a small recent conversation window so replies/corrections have context.
           // Of two messages in one second the first to arrive is earlier, once it has been read.
           const start = saidAt(message);
-          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
+          const earlier = this.store.db.prepare(`SELECT * FROM messages WHERE chat_id=? AND id<>? AND text<>? AND coalesce(edited_at,timestamp)>=? AND (coalesce(edited_at,timestamp)<? OR (coalesce(edited_at,timestamp)=? AND analyzed=1 AND rowid<(SELECT rowid FROM messages WHERE id=?)))
             ORDER BY coalesce(edited_at,timestamp) DESC,rowid DESC LIMIT 15`)
-            .all(group.id, message.id, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
+            .all(group.id, message.id, PEOPLE_PHOTO, start - 6 * 3600000, start, start, message.id) as unknown as Message[];
           // A picture or document full of text is cut, for the words under it come first, and so is a long talk.
           const context = earlier.reverse().map(m => m.kind !== 'text' ? { ...m, text: m.text.slice(0, 1999) } : m).filter(m => m.text.length < 2000);
           // Its chat may be about to wait for an attachment, and "Cancelled, sorry!" to stand behind that.

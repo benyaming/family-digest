@@ -11,15 +11,18 @@ export const UNREAD_PICTURE = '[Изображение: содержимое н�
 export const UNREAD_DOCUMENT = '; содержимое не прочитано]';
 // Of dates written in Hebrew letters about half were misread in real pictures, and hardly any written in digits.
 const PICTURE_WORDS = '[Текст на картинке, даты еврейскими буквами могут быть прочитаны неточно]', PHOTO = '[Фотография без текста]';
+/** What stands for a picture of people nobody wrote a word under. It is not read, and nobody is asked about it. */
+export const PEOPLE_PHOTO = '[Фотография людей, не прочитана]';
 const VOICE_WORDS = '[Голосовое сообщение, расшифровка может быть неточной]', SILENCE = '[Голосовое сообщение без слов]';
 /** What a message says once its attachment is read: the sender's own words first, then the attachment's. */
 function wording(said: string, kind: string, attachment?: { state: AttachmentState; text: string }) {
-  if (attachment?.state !== 'read' && attachment?.state !== 'wordless') return said;
+  if (!attachment || attachment.state === 'waiting' || attachment.state === 'failed') return said;
   if (kind === 'document') {
     const named = said.endsWith(UNREAD_DOCUMENT) ? said.slice(0, -UNREAD_DOCUMENT.length) : said;
-    return attachment.state === 'read' ? `${named}; его текст:]\n${attachment.text}` : `${named}; в нём нет текста]`;
+    return attachment.state === 'read' ? `${named}; его текст:]\n${attachment.text}` : `${named}; ${attachment.state === 'people' ? 'в нём фотографии людей, не прочитаны' : 'в нём нет текста'}]`;
   }
   const caption = said === UNREAD_PICTURE || said === UNREAD_VOICE ? '' : said, voice = kind === 'audio';
+  if (attachment.state === 'people') return caption || PEOPLE_PHOTO;
   if (attachment.state === 'wordless') return caption || (voice ? SILENCE : PHOTO);
   return [caption, `${voice ? VOICE_WORDS : PICTURE_WORDS}\n${attachment.text}`].filter(Boolean).join('\n');
 }
@@ -177,6 +180,11 @@ export class Store {
       WHERE a.state='waiting' AND a.next_at<=? AND m.kind=? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY a.next_at,a.received_at,m.timestamp,m.rowid LIMIT 1`)
       .get(now, kind, ...chats) as unknown as { id: string; chatId: string; source: string; attempts: number } | undefined;
   }
+  /** The pictures found to show people, by the hash of them. */
+  readonly withheld = {
+    has: (picture: string) => this.get(`people:${picture}`, false),
+    add: (picture: string) => this.set(`people:${picture}`, true),
+  };
   /** Whether an attachment is still to be read. Its message may have been deleted meanwhile. */
   unreadAttachment(id: string) { return !!this.db.prepare("SELECT 1 FROM attachments WHERE message_id=? AND state='waiting'").get(id); }
   retryAttachment(id: string, attempts: number, nextAt: number) { this.db.prepare('UPDATE attachments SET attempts=?,next_at=? WHERE message_id=?').run(attempts, nextAt, id); }
@@ -193,7 +201,7 @@ export class Store {
       const message = this.db.prepare('SELECT text,kind FROM messages WHERE id=?').get(id) as unknown as Message;
       const told = wording(message.text, message.kind, { state, text });
       // The name of a document is always there to be read, and so may be a caption above it.
-      if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=(analyzed AND ?) OR ?,revision=revision+1 WHERE id=?').run(told, +(state === 'wordless'), +(state === 'wordless' && message.kind !== 'document'), id);
+      if (told !== message.text) this.db.prepare('UPDATE messages SET text=?,analyzed=(analyzed AND ?) OR ?,revision=revision+1 WHERE id=?').run(told, +(state !== 'read'), +(state !== 'read' && message.kind !== 'document'), id);
       return true;
     });
   }
@@ -209,9 +217,9 @@ export class Store {
     const first = messages.reduce((a, b) => saidAt(b) < saidAt(a) ? b : a);
     const own = new Set(messages.map(m => m.id)), times = messages.map(saidAt).sort((a, b) => a - b);
     const rows = (this.db.prepare(`SELECT id,chat_id,external_id,sender,timestamp,substr(text,1,1999) text,kind,historical,analyzed,revision,edited_at FROM messages
-      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?) 
+      WHERE chat_id=? AND (analyzed=1 OR ?) AND historical=0 AND text NOT IN (?,?,?,?)
         AND (coalesce(edited_at,timestamp)>? OR (coalesce(edited_at,timestamp)=? AND rowid>(SELECT rowid FROM messages WHERE id=?))) ORDER BY coalesce(edited_at,timestamp),rowid`)
-      .all(first.chat_id, +pending, DELETED, PHOTO, SILENCE, times[0]!, times[0]!, first.id) as unknown as Message[]).filter(m => !own.has(m.id));
+      .all(first.chat_id, +pending, DELETED, PHOTO, SILENCE, PEOPLE_PHOTO, times[0]!, times[0]!, first.id) as unknown as Message[]).filter(m => !own.has(m.id));
     let under = 0, room = characters;
     const ranked = rows.map((row, i) => {
       while (times.length && times[0]! <= saidAt(row)) { times.shift(); under = 0; }
@@ -247,7 +255,7 @@ export class Store {
       const text = read ? wording(said, read.kind, read) : said;
       this.db.prepare(`UPDATE messages SET text=?,analyzed=?,edited_at=max(?,timestamp),revision=revision+1
         WHERE id=? AND text<>? AND (? OR edited_at IS NULL OR edited_at<=max(?,timestamp))`)
-        .run(text, +deleted, at, id, text, +deleted, at);
+        .run(text, +(deleted || text === PEOPLE_PHOTO), at, id, text, +deleted, at);
     });
   }
   /** When an attachment was last read. */
@@ -287,6 +295,7 @@ export class Store {
     const row = this.db.prepare('SELECT * FROM messages WHERE id=?').get(id) as unknown as Message | undefined;
     return row && chats.includes(row.chat_id) ? row : undefined;
   }
+  /** Photos of people without a caption are left out: a "не" in a question would find an album of them before anything else. */
   search(query: string, chats: string[], limit = 30): Message[] {
     if (!chats.length) return [];
     const tokens = query.match(/[\p{L}\p{N}]+/gu)?.slice(0, 20) || [];
@@ -295,8 +304,8 @@ export class Store {
     const fts = [...new Set(tokens.flatMap(searchVariants))].slice(0, 200)
       .map(t => t.length >= 3 ? `"${t}"*` : `"${t}"`).join(' OR ');
     return this.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid
-      WHERE messages_fts MATCH ? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY rank, m.timestamp DESC LIMIT ?`)
-      .all(fts, ...chats, limit) as unknown as Message[];
+      WHERE messages_fts MATCH ? AND m.text<>? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY rank, m.timestamp DESC LIMIT ?`)
+      .all(fts, PEOPLE_PHOTO, ...chats, limit) as unknown as Message[];
   }
   memories(confirmedOnly = true): Memory[] {
     return this.db.prepare(`SELECT * FROM memory ${confirmedOnly ? 'WHERE confirmed=1' : ''} ORDER BY updated_at DESC LIMIT 200`).all() as unknown as Memory[];

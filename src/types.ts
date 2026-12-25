@@ -15,8 +15,8 @@ export interface Message {
   /** How far the reading of its attachment is, and when it arrived. Empty without one to read. */
   attachment?: AttachmentState | null; attachment_at?: number | null;
 }
-/** A wordless one is a photo, or a recording nobody speaks in; a failed one could not be fetched or made out. */
-export type AttachmentState = 'waiting' | 'read' | 'wordless' | 'failed';
+/** A wordless one is a photo, or a recording nobody speaks in; a failed one could not be fetched or made out; one of people is not read. */
+export type AttachmentState = 'waiting' | 'read' | 'wordless' | 'failed' | 'people';
 /** When a message came to say what it says now. */
 export const saidAt = (m: Pick<Message, 'timestamp' | 'edited_at'>) => m.edited_at ?? m.timestamp;
 export interface IncomingMessage {
