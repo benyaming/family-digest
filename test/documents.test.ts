@@ -290,6 +290,18 @@ test('a page that fails to be checked does not hide that none can be read', asyn
   const model = new DocumentModel(new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey: '' }, request));
   await assert.rejects(model.read(three, yes), (e: Error) => !(e instanceof PartlyRead) && /HTTP 400/.test(e.message));
 });
+test('a page of people is not judged anew after a restart', async () => {
+  const { store } = setup(), sent: number[] = [];
+  const start = (...answers: (string | Error | typeof PEOPLE)[]) => new DocumentModel({ readPage: async page => { sent.push(page.length); const answer = answers.shift(); if (answer instanceof Error) throw answer; return answer; } }, store.peoplePages);
+  await assert.rejects(start(PEOPLE, away).read(pdf(notice, { pages: 2 }), yes), ModelUnavailable);
+  assert.equal(await start('два', 'один').read(pdf(notice, { pages: 2 }), yes), `${PAGES}\n[На этой странице фотография людей, она не прочитана]\n\nдва`);
+  // One of which every page is known says nothing about the model, which was not asked.
+  const long = pdf(notice, { pages: 11 });
+  await start(...Array(20).fill(PEOPLE)).read(long, yes); await start(PEOPLE, PEOPLE).read(pdf('', { pages: 2 }), yes);
+  const again = [await start().read(long, yes), await start().read(pdf('', { pages: 2 }), yes)];
+  assert.ok(again.every(a => a instanceof Unasked && !(a instanceof Checked)) && (again[1] as Unasked).text === PEOPLE);
+  assert.equal(sent.length, 15); store.close();
+});
 test('documents of photos do not speak against one that cannot be read while nothing can', async () => {
   let photos = false, asked = 0;
   const request = (async (_url: unknown, init: RequestInit) => {

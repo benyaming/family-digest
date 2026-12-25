@@ -59,7 +59,7 @@ export const PEOPLE = Symbol('people');
 /** Failures to read a picture that was checked just before. A model may well do the one, which is short, and not the other. */
 const checked = new WeakSet<Error>();
 /** What was read without asking the model, and so says nothing about how it is. */
-export class Unasked { constructor(readonly text?: string) {} }
+export class Unasked { constructor(readonly text?: string | typeof PEOPLE) {} }
 /** The model was asked only who is on the pictures, and read none. */
 export class Checked extends Unasked {}
 /** The model answered about some pages and failed on others. The text says which. */
@@ -109,13 +109,15 @@ export class PictureModel implements AttachmentModel {
 export class DocumentModel implements AttachmentModel {
   /** What was made out so far of the documents that are to be tried again. The pages that fail may not be the same each time. */
   private kept = new Map<string, (string | typeof PEOPLE | undefined)[]>();
-  constructor(private model: Pick<PictureModel, 'readPage'>) {}
+  /** `people` outlives a restart: a page found to show people is not judged anew when the document is tried again. */
+  constructor(private model: Pick<PictureModel, 'readPage'>, private people: { has(page: string): boolean; add(page: string): unknown } = new Set<string>()) {}
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
     if ('text' in content) return new Unasked(content.text);
     if (!content.pages.some(Boolean)) return new Unasked();
     const id = createHash('sha256').update(file).digest('hex'), said = this.kept.get(id) ?? content.pages.map(() => undefined);
     this.kept.delete(id); this.kept.set(id, said);
+    for (const i of said.keys()) if (this.people.has(`${id}:${i}`)) said[i] = PEOPLE;
     if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
     const read = (page: Page) => this.model.readPage(Buffer.from(page.picture), page.words, wanted);
     let before = said.some(text => text !== undefined), answered = false, looked = false, hung = 0;
@@ -130,7 +132,7 @@ export class DocumentModel implements AttachmentModel {
         const text = await read(page);
         // Letters in a font that is not in the file are not drawn, so the page looks empty. A number alone is that of the page.
         said[i] = text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : undefined;
-        if (text === PEOPLE) looked = true; else answered = true;
+        if (text === PEOPLE) { looked = true; this.people.add(`${id}:${i}`); } else answered = true;
         hung = 0;
       } catch (e) {
         failures.push(e); hung = late(e) ? hung + 1 : 0;
@@ -148,7 +150,7 @@ export class DocumentModel implements AttachmentModel {
     if (failure && !able(failure)) throw failure;
     if (!failure || !said.includes(undefined)) this.kept.delete(id);
     const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
-    if (!more && said.includes(PEOPLE) && said.every(text => text === PEOPLE || text === '')) return PEOPLE;
+    if (!more && said.includes(PEOPLE) && said.every(text => text === PEOPLE || text === '')) return looked || answered ? PEOPLE : new Unasked(PEOPLE);
     if (!said.some(Boolean)) {
       if (failure) throw failure;
       return said.includes(undefined) ? undefined : more;
@@ -156,7 +158,7 @@ export class DocumentModel implements AttachmentModel {
     const text = [...said.map(text => text === PEOPLE ? '[На этой странице фотография людей, она не прочитана]' : text ?? '[Эту страницу не удалось прочитать]'), more].filter(Boolean).join('\n\n');
     const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}`;
     if (failure && said.includes(undefined)) throw new PartlyRead(whole, failure, answered);
-    return answered ? whole : new Checked(whole);
+    return answered ? whole : looked ? new Checked(whole) : new Unasked(whole);
   }
 }
 export class VoiceModel implements AttachmentModel {
