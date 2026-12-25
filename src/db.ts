@@ -180,10 +180,10 @@ export class Store {
       WHERE a.state='waiting' AND a.next_at<=? AND m.kind=? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY a.next_at,a.received_at,m.timestamp,m.rowid LIMIT 1`)
       .get(now, kind, ...chats) as unknown as { id: string; chatId: string; source: string; attempts: number } | undefined;
   }
-  /** The pages of documents that show people, by the hash of the file and their number. The newest thousand are kept, far more than wait at any time. */
-  readonly peoplePages = {
-    has: (page: string) => this.get<string[]>('attachments:people', []).includes(page),
-    add: (page: string) => this.set('attachments:people', [...this.get<string[]>('attachments:people', []).slice(-999), page]),
+  /** The pictures found to show people, by the hash of them. */
+  readonly withheld = {
+    has: (picture: string) => this.get(`people:${picture}`, false),
+    add: (picture: string) => this.set(`people:${picture}`, true),
   };
   /** Whether an attachment is still to be read. Its message may have been deleted meanwhile. */
   unreadAttachment(id: string) { return !!this.db.prepare("SELECT 1 FROM attachments WHERE message_id=? AND state='waiting'").get(id); }

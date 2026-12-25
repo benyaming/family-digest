@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import { getMediaKeys, proto } from '@whiskeysockets/baileys';
-import { AttachmentReader, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PEOPLE, PictureModel, pictureType, unpackVoice, VoiceModel } from '../src/attachments.js';
+import { AttachmentReader, attachmentSource, downloadAttachment, MAX_ATTACHMENT_BYTES, PEOPLE, PictureModel, pictureType, Unasked, unpackVoice, VoiceModel, type Withheld } from '../src/attachments.js';
 import { loadEnv } from '../src/config.js';
 import { DELETED, PEOPLE_PHOTO, UNREAD_PICTURE, UNREAD_VOICE } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
@@ -893,10 +893,10 @@ function recording(respond: Respond) {
   return { request, sent };
 }
 /** A model that is asked whether there are people in the picture (`checks`), and then what it says (`sent`). */
-function seeing(respond: Respond, visionApiKey = '', verdict: Respond = answer('{"people":"no"}')) {
+function seeing(respond: Respond, visionApiKey = '', verdict: Respond = answer('{"people":"no"}'), withheld?: Withheld) {
   const { request, sent } = recording(respond), { request: check, sent: checks } = recording(verdict);
   const either = ((url: string, init: RequestInit) => (JSON.parse(init.body as string).messages[0].content.includes('{"people":') ? check : request)(url, init)) as typeof fetch;
-  return { model: new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey }, either), sent, checks };
+  return { model: new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey }, either, withheld), sent, checks };
 }
 function hearing(respond: Respond, speechApiKey = '', speechLanguage = '') {
   const { request, sent } = recording(respond);
@@ -966,6 +966,22 @@ test('a picture no longer wanted once it was checked is not read', async () => {
   assert.equal(await model.read(png(10, 10), () => checks.length === 0), undefined);
   assert.deepEqual([checks.length, sent.length], [1, 0]);
 });
+test('a photo of people found while WhatsApp went away is not judged again', async () => {
+  const verdicts = ['yes', 'no'], env = setup(); env.store.set('wa:status', 'connected');
+  const { model, sent, checks } = seeing(answer(reply('text', words)), '', () => { env.store.set('wa:status', 'reconnecting'); return answer(`{"people":"${verdicts.shift()}"}`)(); }, env.store.withheld);
+  const reader = new AttachmentReader(env.service, 'image', model, undefined, async () => png(10, 10));
+  post(env, 'a'); await reader.tick(() => now);
+  assert.equal(state(env, 'a'), 'waiting');
+  env.store.set('wa:status', 'connected'); await reader.tick(() => now + hour);
+  assert.deepEqual([state(env, 'a'), checks.length, sent.length], ['people', 1, 0]); env.store.close();
+});
+test('a picture found meanwhile to show people is not read, nor are its words kept', async () => {
+  for (const during of ['check', 'reading']) {
+    const held = new Set<string>(), hold = (now: string) => { if (now === during) held.add(createHash('sha256').update(png(10, 10)).digest('hex')); };
+    const { model, sent } = seeing(() => { hold('reading'); return answer(reply('text', words))(); }, '', () => { hold('check'); return answer('{"people":"no"}')(); }, held);
+    assert.deepEqual(await model.read(png(10, 10)), new Unasked(PEOPLE)); assert.equal(sent.length, during === 'check' ? 0 : 1);
+  }
+});
 test('while the check fails the picture waits, and nothing is read from it', async () => {
   for (const [verdict, trouble] of [[() => new Response('', { status: 503 }), 'Attachment model returned HTTP 503'], [answer('no'), 'Attachment model gives answers that cannot be used']] as const) {
     let respond: Respond = verdict;
@@ -982,11 +998,12 @@ test('while the check fails the picture waits, and nothing is read from it', asy
 test('photos of people found while no picture can be read do not speak against the pictures', async () => {
   for (const failure of [() => new Response('', { status: 400 }), fail(late), answer('{')]) {
     let respond: Respond = failure, people = false;
-    const env = setup(), { model } = seeing(() => respond(), '', () => answer(`{"people":"${people ? 'yes' : 'no'}"}`)()); env.store.set('wa:status', 'connected');
-    const reader = new AttachmentReader(env.service, 'image', model, undefined, async source => { people = source.startsWith('people'); return png(10, 10); });
+    const env = setup(), { model, checks } = seeing(() => respond(), '', () => answer(`{"people":"${people ? 'yes' : 'no'}"}`)()); env.store.set('wa:status', 'connected');
+    const reader = new AttachmentReader(env.service, 'image', model, undefined, async source => { people = source.startsWith('people'); return png(10, people ? 20 + Number(source.slice(6)) : 10); });
     post(env, 'notice');
     for (let i = 0; i < 8; i++) { const at = now + i * 7 * hour; post(env, `people${i}`, {}, at); await reader.tick(() => at); await reader.tick(() => at + hour); assert.equal(state(env, `people${i}`), 'people'); assert.ok(env.store.get('attachments:image:error', null)); }
     assert.equal(state(env, 'notice'), 'waiting');
+    assert.ok(checks.length >= 16);
     respond = answer(reply('text', words)); await reader.tick(() => now + 10 * day);
     assert.deepEqual([state(env, 'notice'), env.store.get('attachments:image:error', null)], ['read', null]); env.store.close();
   }

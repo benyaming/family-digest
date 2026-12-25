@@ -63,16 +63,22 @@ export class Unasked { constructor(readonly text?: string | typeof PEOPLE) {} }
 /** The model was asked only who is on the pictures, and read none. */
 export class Checked extends Unasked {}
 /** The model answered about some pages and failed on others. The text says which. */
-export class PartlyRead extends Error { constructor(readonly text: string, cause: unknown, readonly read = true) { super('Some pages were not read', { cause }); } }
+export class PartlyRead extends Error {
+  /** `tell` puts the text together when it is wanted, without the pages found to show people by then. */
+  constructor(readonly tell: () => string, cause: unknown, readonly read = true) { super('Some pages were not read', { cause }); }
+  get text() { return this.tell(); }
+}
 /**
  * Tells what an attachment says: '' when it has no words, and nothing when they cannot be made
  * out. `wanted` is asked again before the file is sent, when getting it ready took a while.
  */
 export interface AttachmentModel { read(file: Buffer, wanted: () => boolean): Promise<string | undefined | Unasked | typeof PEOPLE> }
 
-
+/** The pictures found to show people, by the hash of them. That holds from then on: another answer another time would have one read after all. */
+export interface Withheld { has(picture: string): boolean; add(picture: string): unknown }
+const pictureId = (picture: Uint8Array) => createHash('sha256').update(picture).digest('hex');
 export class PictureModel implements AttachmentModel {
-  constructor(private env: Pick<Env, 'visionBaseUrl' | 'visionApiKey' | 'visionModel'>, private request: typeof fetch = fetch) {}
+  constructor(private env: Pick<Env, 'visionBaseUrl' | 'visionApiKey' | 'visionModel'>, private request: typeof fetch = fetch, readonly withheld: Withheld = new Set<string>()) {}
   read(picture: Buffer, wanted?: () => boolean) { return this.readPage(picture, '', wanted); }
   private async ask(type: string, picture: Buffer, instruction: string, words: string, max_tokens: number) {
     const body = await ask(this.request, `${this.env.visionBaseUrl}/chat/completions`, this.env.visionApiKey, JSON.stringify({
@@ -89,13 +95,19 @@ export class PictureModel implements AttachmentModel {
     const type = pictureType(picture);
     if (!type) throw new AttachmentRefused('Not a picture that can be read');
     // Only a clear "no" has it read. An answer that is none is an error, and the picture waits.
+    const id = pictureId(picture);
+    // The other reader may find out about the same picture at any moment.
+    const held = () => this.withheld.has(id);
+    if (held()) return new Unasked(PEOPLE);
     const verdict = VERDICT.exec(await this.ask(type, picture, gate, '', 100))?.[1];
     if (!verdict) throw new Error('Picture model did not say whether there are people');
-    if (verdict !== 'no') return PEOPLE;
+    if (verdict !== 'no') { this.withheld.add(id); return PEOPLE; }
+    if (held()) return new Unasked(PEOPLE);
     if (!wanted()) return;
     let answer: z.infer<typeof replySchema>;
     try { answer = replySchema.parse(JSON.parse(await this.ask(type, picture, words ? pageInstruction : instruction, words, 4000))); }
     catch (e) { if (e instanceof Error) checked.add(e); throw e; }
+    if (held()) return new Unasked(PEOPLE);
     const { kind, text } = answer;
     if (kind === 'unreadable') return;
     return kind === 'text' ? text.trim() : '';
@@ -109,16 +121,17 @@ export class PictureModel implements AttachmentModel {
 export class DocumentModel implements AttachmentModel {
   /** What was made out so far of the documents that are to be tried again. The pages that fail may not be the same each time. */
   private kept = new Map<string, (string | typeof PEOPLE | undefined)[]>();
-  /** `people` outlives a restart: a page found to show people is not judged anew when the document is tried again. */
-  constructor(private model: Pick<PictureModel, 'readPage'>, private people: { has(page: string): boolean; add(page: string): unknown } = new Set<string>()) {}
+  constructor(private model: Pick<PictureModel, 'readPage'> & Partial<Pick<PictureModel, 'withheld'>>) {}
   async read(file: Buffer, wanted: () => boolean) {
     const content = await unpackDocument(file);
     if ('text' in content) return new Unasked(content.text);
     if (!content.pages.some(Boolean)) return new Unasked();
     const id = createHash('sha256').update(file).digest('hex'), said = this.kept.get(id) ?? content.pages.map(() => undefined);
     this.kept.delete(id); this.kept.set(id, said);
-    for (const i of said.keys()) if (this.people.has(`${id}:${i}`)) said[i] = PEOPLE;
     if (this.kept.size > 20) this.kept.delete(this.kept.keys().next().value!);
+    const ids = content.pages.map(page => page && pictureId(page.picture));
+    /** Takes back the words of a page that was found to show people after it was read. */
+    const settle = () => { for (const [i, id] of ids.entries()) if (id && this.model.withheld?.has(id)) said[i] = PEOPLE; };
     const read = (page: Page) => this.model.readPage(Buffer.from(page.picture), page.words, wanted);
     let before = said.some(text => text !== undefined), answered = false, looked = false, hung = 0;
     const failures: unknown[] = [];
@@ -129,17 +142,17 @@ export class DocumentModel implements AttachmentModel {
       // A model that let two pages in a row wait in vain is not asked about the rest.
       if (!page || said[i] !== undefined || hung === 2) continue;
       try {
-        const text = await read(page);
+        const answer = await read(page), text = answer instanceof Unasked ? PEOPLE : answer;
         // Letters in a font that is not in the file are not drawn, so the page looks empty. A number alone is that of the page.
         said[i] = text || !/\p{L}{2}|\d\D+\d/u.test(page.words) ? text : undefined;
-        if (text === PEOPLE) { looked = true; this.people.add(`${id}:${i}`); } else answered = true;
+        if (text !== PEOPLE) answered = true; else if (text === answer) looked = true;
         hung = 0;
       } catch (e) {
         failures.push(e); hung = late(e) ? hung + 1 : 0;
-        // Whether that is the page or the model, an empty one will tell. One of the document's own might be judged otherwise this time.
+        // Whether that is the page or the model, an empty one will tell. It is none of the document's own, which would be read for nothing.
         if (before && !able(e) && !away(e) && wanted()) {
           const again = await this.model.readPage(EMPTY_PAGE, '', wanted).catch(e => e as Error);
-          if (again === PEOPLE) looked = true; else answered = !(again instanceof Error);
+          if (again === PEOPLE) looked = true; else answered = again === undefined || typeof again === 'string';
           before = false;
         }
         if (away(e) || (late(e) && !able(e))) throw e;
@@ -148,6 +161,7 @@ export class DocumentModel implements AttachmentModel {
     // One that says nothing about the document outweighs those that do.
     const failure = failures.find(e => !able(e)) ?? failures[0];
     if (failure && !able(failure)) throw failure;
+    settle();
     if (!failure || !said.includes(undefined)) this.kept.delete(id);
     const more = content.total > said.length ? `[Прочитаны только первые ${said.length} страниц из ${content.total}]` : '';
     if (!more && said.includes(PEOPLE) && said.every(text => text === PEOPLE || text === '')) return looked || answered ? PEOPLE : new Unasked(PEOPLE);
@@ -155,10 +169,13 @@ export class DocumentModel implements AttachmentModel {
       if (failure) throw failure;
       return said.includes(undefined) ? undefined : more;
     }
-    const text = [...said.map(text => text === PEOPLE ? '[На этой странице фотография людей, она не прочитана]' : text ?? '[Эту страницу не удалось прочитать]'), more].filter(Boolean).join('\n\n');
-    const whole = `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}`;
-    if (failure && said.includes(undefined)) throw new PartlyRead(whole, failure, answered);
-    return answered ? whole : looked ? new Checked(whole) : new Unasked(whole);
+    const tell = () => {
+      settle();
+      const text = [...said.map(text => text === PEOPLE ? '[На этой странице фотография людей, она не прочитана]' : text ?? '[Эту страницу не удалось прочитать]'), more].filter(Boolean).join('\n\n');
+      return `[Прочитан по изображению, даты еврейскими буквами могут быть неточны]\n${text}`;
+    };
+    if (failure && said.includes(undefined)) throw new PartlyRead(tell, failure, answered);
+    return answered ? tell() : looked ? new Checked(tell()) : new Unasked(tell());
   }
 }
 export class VoiceModel implements AttachmentModel {
@@ -282,9 +299,9 @@ export class AttachmentReader {
   private stopped = false;
   /** While the model is away, when to ask again, and how often it was asked in vain. */
   private pause = { until: 0, count: 0 };
-  /** How often the model has answered, and how often it has read something. For each attachment, how often it had when it last failed on it, the failures that count, the useless answers, and what was read of it all the same. */
+  /** How often the model has answered, and how often it has read something. For each attachment, how often it had when it last failed on it, the failures that count, the useless answers, and what tells what was read of it all the same. */
   private answers = { any: 0, read: 0 };
-  private faults = new Map<string, { answers: { any: number; read: number }; count: number; useless: number; text?: string }>();
+  private faults = new Map<string, { answers: { any: number; read: number }; count: number; useless: number; tell?: () => string }>();
   private told: string | null = null;
   /** The last trouble was with reading what had been checked, so a check that succeeds does not end it. */
   private unread = false;
@@ -352,12 +369,12 @@ export class AttachmentReader {
       const partly = e instanceof PartlyRead;
       if (partly) this.answered(e.read);
       const useless = !partly && !late(e) && !(e instanceof ModelUnavailable);
-      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0, text: undefined }, own = partly || (!away(e) && (checked.has(e as Error) ? this.answers.read > before.answers.read : this.answers.any > before.answers.any));
-      const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless, text: partly ? e.text : before.text };
+      const before = this.faults.get(id) ?? { answers: this.answers, count: 0, useless: 0, tell: undefined }, own = partly || (!away(e) && (checked.has(e as Error) ? this.answers.read > before.answers.read : this.answers.any > before.answers.any));
+      const fault = { answers: this.answers, count: before.count + +own, useless: before.useless + +useless, tell: partly ? e.tell : before.tell };
       this.faults.set(id, fault);
       // A useless answer may be paid for like any other, so twelve are the end, most of a day after the first.
       // What was read of a document by then is kept.
-      if (fault.count === 3 || fault.useless === 12) return fault.text ? end('read', fault.text) : giveUp(e);
+      if (fault.count === 3 || fault.useless === 12) return fault.tell ? end('read', fault.tell()) : giveUp(e);
       if (own) return later();
       // Only our own words here too. The next one asked about is another, in case only this one
       // brings the model down. It is not put off for as long as a bad one: the model may be back
