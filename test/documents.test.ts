@@ -283,6 +283,13 @@ test('no page is shown to the model again once it was made out, to be judged oth
   // The fifth is an empty one, which only shows that the model is there.
   assert.equal(sent.length, 6); assert.ok(sent[4]!.length < 2000 && !sent.some((page, i) => i !== 4 && page.equals(sent[4]!)));
 });
+test('a page that fails to be checked does not hide that none can be read', async () => {
+  const verdicts = ['{"people":"yes"}', 'garbage', '{"people":"no"}'];
+  const request = (async (_url: unknown, init: RequestInit) => (init.body as string).includes('{\\"people\\":')
+    ? Response.json({ choices: [{ message: { content: verdicts.shift() }, finish_reason: 'stop' }] }) : new Response('', { status: 400 })) as typeof fetch;
+  const model = new DocumentModel(new PictureModel({ visionBaseUrl: 'http://mock/v1', visionModel: 'sees', visionApiKey: '' }, request));
+  await assert.rejects(model.read(three, yes), (e: Error) => !(e instanceof PartlyRead) && /HTTP 400/.test(e.message));
+});
 test('documents of photos do not speak against one that cannot be read while nothing can', async () => {
   let photos = false, asked = 0;
   const request = (async (_url: unknown, init: RequestInit) => {

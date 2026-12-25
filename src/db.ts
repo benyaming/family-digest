@@ -290,6 +290,7 @@ export class Store {
     const row = this.db.prepare('SELECT * FROM messages WHERE id=?').get(id) as unknown as Message | undefined;
     return row && chats.includes(row.chat_id) ? row : undefined;
   }
+  /** Photos of people without a caption are left out: a "не" in a question would find an album of them before anything else. */
   search(query: string, chats: string[], limit = 30): Message[] {
     if (!chats.length) return [];
     const tokens = query.match(/[\p{L}\p{N}]+/gu)?.slice(0, 20) || [];
@@ -298,8 +299,8 @@ export class Store {
     const fts = [...new Set(tokens.flatMap(searchVariants))].slice(0, 200)
       .map(t => t.length >= 3 ? `"${t}"*` : `"${t}"`).join(' OR ');
     return this.db.prepare(`SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid
-      WHERE messages_fts MATCH ? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY rank, m.timestamp DESC LIMIT ?`)
-      .all(fts, ...chats, limit) as unknown as Message[];
+      WHERE messages_fts MATCH ? AND m.text<>? AND m.chat_id IN (${chats.map(() => '?')}) ORDER BY rank, m.timestamp DESC LIMIT ?`)
+      .all(fts, PEOPLE_PHOTO, ...chats, limit) as unknown as Message[];
   }
   memories(confirmedOnly = true): Memory[] {
     return this.db.prepare(`SELECT * FROM memory ${confirmedOnly ? 'WHERE confirmed=1' : ''} ORDER BY updated_at DESC LIMIT 200`).all() as unknown as Memory[];

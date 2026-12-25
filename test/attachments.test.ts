@@ -184,6 +184,14 @@ test('nothing is asked about a photo of people without a caption, and its captio
   await env.service.analyzePending(now + minute);
   assert.deepEqual(env.calls.slice(2).map(c => c.text), ['Новая подпись']); env.store.close();
 });
+test('a question does not find photos of people without a caption', async () => {
+  let asked: string[] = [];
+  const env = setup({ answer: async (_question, messages) => { asked = messages.map(m => m.external_id); return { answer: 'Да', sources: [] }; } });
+  for (let i = 0; i < 20; i++) env.store.finishAttachment(post(env, `album${i}`), 'people', '', now);
+  env.store.finishAttachment(post(env, 'captioned', { text: 'Не забудьте воду' }), 'people', '', now);
+  await env.service.ask('Почему завтра не будет занятий?');
+  assert.deepEqual(asked, ['captioned']); env.store.close();
+});
 test('a digest asks the text model nothing about photos of people, and tells of none a second time', async () => {
   const batches: string[][] = [];
   const env = setup({ analyze: async (messages: Message[]) => { batches.push(messages.map(m => m.external_id)); return analysis(messages); } });
@@ -977,10 +985,10 @@ test('photos of people found while no picture can be read do not speak against t
     const env = setup(), { model } = seeing(() => respond(), '', () => answer(`{"people":"${people ? 'yes' : 'no'}"}`)()); env.store.set('wa:status', 'connected');
     const reader = new AttachmentReader(env.service, 'image', model, undefined, async source => { people = source.startsWith('people'); return png(10, 10); });
     post(env, 'notice');
-    for (let i = 0; i < 8; i++) { const at = now + i * 7 * hour; post(env, `people${i}`, {}, at); await reader.tick(() => at); await reader.tick(() => at + hour); assert.equal(state(env, `people${i}`), 'people'); }
+    for (let i = 0; i < 8; i++) { const at = now + i * 7 * hour; post(env, `people${i}`, {}, at); await reader.tick(() => at); await reader.tick(() => at + hour); assert.equal(state(env, `people${i}`), 'people'); assert.ok(env.store.get('attachments:image:error', null)); }
     assert.equal(state(env, 'notice'), 'waiting');
     respond = answer(reply('text', words)); await reader.tick(() => now + 10 * day);
-    assert.equal(state(env, 'notice'), 'read'); env.store.close();
+    assert.deepEqual([state(env, 'notice'), env.store.get('attachments:image:error', null)], ['read', null]); env.store.close();
   }
 });
 test('the speech model is sent a form, in a language only when one is set', async () => {
