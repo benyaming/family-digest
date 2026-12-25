@@ -33,7 +33,7 @@ export interface WhatsAppControl {
 }
 export class Telegram {
   // Anything that changes configuration is refused outside a parent's private chat.
-  // Commands that build their own markup; every other reply is sent as plain text.
+  // Commands whose text is HTML. A digest is a rich message, escaped in digest.ts, and every other reply is plain text.
   private static html = new Set(['/link']);
   // Stands in for the screen a slow button press is about to produce, and is replaced by it.
   private static waiting = '⏳ Секунду…';
@@ -547,7 +547,7 @@ export class Telegram {
               // A digest that is not pretty is better than none.
               if (!(e instanceof TelegramError && [400, 404].includes(e.code))) throw e;
               await this.call('sendMessage', { chat_id: chatId, text: row.text, disable_notification: !!row.silent, link_preview_options: { is_disabled: true } });
-              note = 'Rich message refused, sent as plain text';
+              note = `Rich message refused (${e.code} ${e.description}), sent as plain text`;
             }
           }
           else await this.call('sendMessage', { chat_id: chatId, text: row.text, disable_notification: !!row.silent, link_preview_options: { is_disabled: true },

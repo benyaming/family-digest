@@ -42,14 +42,14 @@ function prose(text: string): Piece {
   const emphasised = (part: string) => {
     let html = '', at = 0;
     for (const found of part.matchAll(when)) {
-      html += `${escapeHtml(words(part.slice(at, found.index)))}<b>${found[0]}</b>`;
+      html += `${escapeHtml(part.slice(at, found.index))}<b>${found[0]}</b>`;
       at = found.index + found[0].length;
     }
-    return html + escapeHtml(words(part.slice(at)));
+    return html + escapeHtml(part.slice(at));
   };
   const source = clean(text), out = { html: '', plain: '' };
   let at = 0;
-  const upTo = (end: number) => { const part = source.slice(at, end); out.html += emphasised(part); out.plain += words(part); };
+  const upTo = (end: number) => { const part = words(source.slice(at, end)); out.html += emphasised(part); out.plain += part; };
   for (const found of source.matchAll(link)) {
     const written = address(found[0]);
     let url: URL;
@@ -90,12 +90,12 @@ export function attachedLine(a: Attached): string {
 
 /** One message: rich HTML for `sendRichMessage`, and the same as plain text. */
 export type DigestPart = Piece;
-type Block = Piece & { item?: number };
+type Block = Piece & { item?: number; opens?: boolean };
 const named = (g: { group: string; children: string[] }): Piece => {
   const who = names(g.children), group = isolate(g.group);
   return who ? { html: `<b>${escapeHtml(who)}</b> · ${escapeHtml(group)}`, plain: `${who} · ${group}` } : { html: `<b>${escapeHtml(group)}</b>`, plain: group };
 };
-const heading = (text: string): Block => ({ html: `<h3>${text}</h3>`, plain: `\n${text}` });
+const heading = (text: string): Block => ({ html: `<h3>${text}</h3>`, plain: `\n${text}`, opens: true });
 function blocks(v: DigestView): Block[] {
   const title = `Сводка за ${period(v.from, v.to, v.timezone)}`, out: Block[] = [{ html: `<h2>${title}</h2>`, plain: title }];
   const note = v.empty ? 'За этот период в сохранённой истории сообщений нет.' : !v.actions.length && !v.groups.length ? 'Ничего важного.' : '';
@@ -110,7 +110,7 @@ function blocks(v: DigestView): Block[] {
     const name = named(group), text = prose(group.summary);
     out.push({ html: `<details><summary>${line(name.html)}</summary><p>${line(text.html)}</p></details>`, plain: line(`• ${name.plain}: ${text.plain}`) });
   }
-  if (v.attached.length) out.push({ html: '<hr/>', plain: '' });
+  if (v.attached.length) out.push({ html: '<hr/>', plain: '', opens: true });
   for (const attached of v.attached) {
     const name = named(attached), text = attachedLine(attached);
     out.push({ html: `<p>${line(`📎 ${name.html} — ${text}`)}</p>`, plain: line(`📎 ${name.plain} — ${text}`) });
@@ -125,7 +125,11 @@ export function digestParts(view: DigestView, maxLength = 3800): DigestPart[] {
   const messages: Block[][] = [[]];
   let length = 0;
   for (const block of blocks(view)) {
-    if (messages.at(-1)!.length && length + block.plain.length > maxLength) { messages.push([]); length = 0; }
+    if (messages.at(-1)!.length && length + block.plain.length > maxLength) {
+      // A heading goes with what it is about.
+      const heading = messages.at(-1)!.at(-1)!.opens ? messages.at(-1)!.splice(-1) : [];
+      messages.push(heading); length = heading[0]?.plain.length ?? 0;
+    }
     messages.at(-1)!.push(block); length += block.plain.length + 1;
   }
   return messages.map(message => ({

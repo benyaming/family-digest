@@ -195,17 +195,17 @@ export class FamilyService {
       read.push({ id: group.id, note });
     }
     // A group turned off while the others were being read is left out from here on.
-    const followed = read.filter(r => this.chatIds.includes(r.id)), notes = followed.map(r => r.note);
+    const notes = read.filter(r => this.chatIds.includes(r.id)).map(r => r.note);
     const digest = notes.length ? await this.digestModel.digest(notes, this.context(undefined, to)) : { actions: [], groups: [] };
     const parts = digestParts({
       from: Math.min(from, messages[0]?.timestamp ?? from), to, timezone: this.config.timezone, empty: !messages.length, actions: digest.actions,
       groups: digest.groups.flatMap(({ group, summary }) => { const note = notes[group - 1]; return note ? [{ group: note.group, children: note.children, summary }] : []; }),
-      attached: followed.map(({ id, note }) => this.attached(note, messages.filter(m => m.chat_id === id))).filter(a => a.videos + a.people + a.images + a.documents + a.voices),
+      attached: groups.filter(g => this.chatIds.includes(g.id)).map(g => this.attached(g, messages.filter(m => m.chat_id === g.id))).filter(a => a.videos + a.people + a.images + a.documents + a.voices),
     });
     return { text: plainText(parts), parts, messageCount: messages.length, from, to };
   }
   /** What the digest only mentions: videos and photos of people, which are not read, and what should have been and was not. */
-  private attached({ group, children }: DigestGroup, messages: Message[]): Attached {
+  private attached({ name: group, children }: Group, messages: Message[]): Attached {
     const unread = messages.filter(m => m.text !== DELETED && m.attachment !== 'read' && m.attachment !== 'wordless');
     const of = (kind: string) => unread.filter(m => m.kind === kind && m.attachment !== 'people').length;
     return { group, children, videos: of('video'), people: unread.filter(m => m.attachment === 'people').length, images: of('image'), documents: of('document'), voices: of('audio') };

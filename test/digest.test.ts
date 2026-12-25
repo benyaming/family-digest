@@ -29,6 +29,10 @@ test('every paragraph with Hebrew starts from the left, and a name keeps its own
     for (const row of plain.split('\n').filter(text => /[\u0590-\u05ff]/.test(text))) assert.equal(row[0], '\u200e', row);
   }
 });
+test('a date inside Hebrew words stands out without breaking them up', () => {
+  const { html } = one(view({ actions: [{ who: null, text: 'Прийти на «מסיבה 24.12 בגן».' }] }));
+  assert.ok(html.includes('«\u2068מסיבה <b>24.12</b> בגן\u2069»'), html);
+});
 test('marks of direction in a name cannot turn the text around it', () => {
   const { html } = one(view({ groups: [{ group: '\u202eגן\u2069', children: [], summary: 'Тихо\u202e.' }] }));
   assert.doesNotMatch(html, /[\u202a-\u202e]/);
@@ -65,9 +69,14 @@ test('a long digest is cut between blocks, and its list goes on counting', () =>
   assert.equal(parts.flatMap(part => [...part.html.matchAll(/<li>/g)]).length, 40);
   for (const { html } of parts) {
     const first = /<ol start="(\d+)"><li>Дело (\d+)/.exec(html);
-    if (first) assert.equal(first[1], first[2]);
+    if (html.includes('<ol')) { assert.ok(first, html); assert.equal(first[1], first[2]); }
+    assert.doesNotMatch(html, /(<\/h3>|<hr\/>)$/, 'a heading goes with what it is about');
   }
   assert.match(plainText(parts), /40\. Дело 40/);
+  for (let words = 1; words < 90; words++) {
+    const cut = digestParts(view({ actions: [{ who: null, text: 'слово '.repeat(words) }], groups: [{ group: 'Класс', children: [], summary: 'Итог '.repeat(20) }], attached: [{ ...none, group: 'Класс', children: [], videos: 1 }] }), 400);
+    for (const { html } of cut) assert.doesNotMatch(html, /(<\/h3>|<hr\/>)$/);
+  }
 });
 test('people are counted by group, and a quiet day says so', async () => {
   const { service, store } = setup({ digest: async () => ({ actions: [], groups: [] }) });
@@ -100,7 +109,7 @@ test('a digest Telegram refuses arrives as plain text, once and in its place', a
   assert.ok(sent.every(s => s.body.disable_notification === true));
   assert.equal(sent[1]!.body.parse_mode, undefined);
   assert.equal(store.stats().pendingDelivery, 0);
-  assert.equal(store.db.prepare("SELECT count(*) n FROM outbox WHERE last_error LIKE 'Rich message refused%'").get()!.n, 1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM outbox WHERE last_error LIKE 'Rich message refused (400 no)%'").get()!.n, 1);
   store.close();
 });
 test('a digest that could not be delivered for another reason waits as it is', async () => {

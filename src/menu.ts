@@ -4,8 +4,8 @@ import type { WhatsAppControl } from './telegram.js';
 
 export interface Button { text: string; callback_data: string }
 export interface Screen { text: string; markup: { inline_keyboard: Button[][] }; parseMode?: string }
-// Only the screens that build their own markup opt in; everything else stays plain text,
-// so a digest full of arbitrary Hebrew can never be mangled as broken HTML.
+// Whatever a chat, a parent or a model wrote goes through this before it stands in markup.
+// A screen that builds none stays plain text.
 export const escapeHtml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 export interface Pending { action: 'kid_add' | 'kid_context' | 'group_note' | 'wa_phone' | 'group_search'; key?: string }
 // Buttons used to carry a position in the last rendered list, which meant an older message
@@ -282,7 +282,7 @@ export class Menu {
     try {
       const result = await this.service.summarize(to - 86400000, to);
       // A digest can run past any single message, and the end of it is where the later
-      // groups sit. Send it through the splitting queue rather than cutting it to fit here:
+      // groups sit. It comes cut into messages, and all of them are queued rather than one that fits here:
       // losing a pickup change off the bottom is the exact failure this app exists to avoid.
       this.store.enqueueRich(`summary:${to}`, chatId, result.parts, false, true);
       return screen(`Сводка за сутки · сообщений: ${result.messageCount}\n\nОтправляю её следующим сообщением.`, [[back('home')]]);

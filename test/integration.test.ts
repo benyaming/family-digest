@@ -46,6 +46,15 @@ test('API authenticates all private routes, validates input, and forces imports 
     const put = await app.inject({ method: 'PUT', url: '/memory', headers, payload: { key: 'class', value: '2А' } }); assert.equal(put.statusCode, 200);
   } finally { await app.close(); store.close(); }
 });
+test('API returns a digest as plain text, without what is meant for Telegram', async () => {
+  const { service, store } = setup({}, { groups: [{ id: group, name: 'כיתה א', children: [] }] });
+  service.ingest([fixture('a')]); const app = buildApi(service, token);
+  try {
+    const response = await app.inject({ method: 'POST', url: '/summary', headers: { authorization: `Bearer ${token}` }, payload: { from: '2026-09-07T00:00:00Z', to: '2026-09-08T00:00:00Z' } });
+    assert.deepEqual(Object.keys(response.json()).sort(), ['from', 'messageCount', 'text', 'to']);
+    assert.match(response.json().text, /\n• כיתה א: Завтра экскурсия\.$/);
+  } finally { await app.close(); store.close(); }
+});
 test('API never echoes provider secrets or raw model failure details', async () => {
   const { service, store } = setup({ analyze: async () => { throw new Error('secret-api-key and child details'); } });
   service.ingest([fixture('a')]); const app = buildApi(service, token);
