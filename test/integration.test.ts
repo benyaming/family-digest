@@ -282,6 +282,17 @@ test('only the digest model is told whose words a forwarded message holds', asyn
     assert.equal(/paste the words of somebody else/.test(told), forDigests);
   }
 });
+test('both models are told to name the Tanakh as Jews do', async () => {
+  for (const forDigests of [false, true]) {
+    let told = '';
+    const model = new JsonModel({ llmBaseUrl: 'http://mock/v1', llmApiKey: 'mock', llmModel: 'model', llmJsonMode: true }, (async (_url: unknown, init: RequestInit) => {
+      told = JSON.parse(init.body as string).messages[0].content;
+      return Response.json({ choices: [{ message: { content: '{"actions":[],"groups":[]}' }, finish_reason: 'stop' }] });
+    }) as typeof fetch, forDigests);
+    await model.digest([], {});
+    assert.match(told, /Йеошуа, not Иисус Навин/);
+  }
+});
 test('digests and answers come from the digest model, and alerts from the ordinary one', async () => {
   const asked: string[] = [];
   const { model, store, service: { config } } = setup();
