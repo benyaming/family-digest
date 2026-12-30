@@ -56,12 +56,12 @@ export type Finding = z.infer<typeof findingSchema>;
 export interface DigestGroup { group: string; children: string[]; overviews: string[]; findings: { id: string; title: string; detail: string; day: string | null; shown: boolean }[] }
 /** Something parents are going to be reminded of, as the digest model is shown it. */
 export interface KnownItem { id: string; day: string; children: string[]; text: string }
-/** The entries that can be read. Without the others something is told twice, and that is better than no digest. */
-const readable = <T extends z.ZodTypeAny>(entry: T) => z.array(z.unknown()).catch([]).transform(list => list.slice(0, 40).flatMap((item): z.output<T>[] => { const read = entry.safeParse(item); return read.success ? [read.data] : []; }));
+/** The entries that can be read. Without the others something is told twice or not summed up, and that is better than no digest. */
+const readable = <T extends z.ZodTypeAny>(entry: T) => z.array(z.unknown()).transform(list => list.slice(0, 40).flatMap((item): z.output<T>[] => { const read = entry.safeParse(item); return read.success ? [read.data] : []; }));
 export const digestSchema = z.object({
-  same: readable(z.object({ ids: z.array(z.string().max(40)).max(40), text: z.string().min(1).max(1600) })),
-  replaced: readable(z.object({ id: z.string().max(40), by: z.string().max(40), how: z.enum(['changed', 'called_off']) })),
-  groups: z.array(z.object({ group: z.number().int(), summary: z.string().min(1).max(900) })).max(40),
+  same: readable(z.array(z.string().max(40)).max(40)).catch([]),
+  replaced: readable(z.object({ id: z.string().max(40), by: z.string().max(40), how: z.enum(['changed', 'called_off']) })).catch([]),
+  groups: readable(z.object({ group: z.number().int(), summary: z.string().min(1) })),
 });
 export type Digest = z.infer<typeof digestSchema>;
 /**

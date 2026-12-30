@@ -1,4 +1,4 @@
-import { knownId, settle, type Found, type Plan, type Planned } from './agenda.js';
+import { ended, knownId, settle, short, type Found, type Plan, type Planned, type Told } from './agenda.js';
 import { dayOf, daysAhead, isQuiet } from './calendar.js';
 import { DELETED, hash, PEOPLE_PHOTO, Store } from './db.js';
 import type { Config, Group } from './config.js';
@@ -163,12 +163,12 @@ export class FamilyService {
     this.summaries.set(key, run);
     try { return await run; } finally { this.summaries.delete(key); }
   }
-  /** What is on the days a digest written now is the last to speak of beforehand, a list for each. */
-  private ahead(items: (Action & { day: string | null })[], now: number): Ahead {
-    const { first, last } = daysAhead(this.config, now), days = new Map<string, Action[]>();
-    for (const { day, children, text } of items) if (day && day >= first && day <= last) days.set(day, [...(days.get(day) ?? []), { children, text }]);
+  /** What is on the days a digest written now is the last to speak of beforehand, a list for each, and the rest of it. */
+  private ahead<T extends Action & { day: string | null }>(items: T[], now: number): Ahead & { rest: T[] } {
+    const { first, last } = daysAhead(this.config, now), days = new Map<string, Action[]>(), rest: T[] = [];
+    for (const item of items) if (item.day && item.day >= first && item.day <= last) days.set(item.day, [...(days.get(item.day) ?? []), item]); else rest.push(item);
     // One written in quiet hours is read when they end, and then "tomorrow" is another day.
-    return { today: isQuiet(this.config, now) ? null : this.day(now), days: [...days].sort(([a], [b]) => a < b ? -1 : 1).map(([day, actions]) => ({ day, actions })) };
+    return { rest, today: isQuiet(this.config, now) ? null : this.day(now), days: [...days].sort(([a], [b]) => a < b ? -1 : 1).map(([day, actions]) => ({ day, actions })) };
   }
   /** What is due soon as it was told before, for when no digest can be written. */
   reminders(now: number): DigestPart[] {
@@ -178,20 +178,19 @@ export class FamilyService {
   }
   /** The finding in full, as it is printed in a digest and repeated the evening before its day. */
   private inFull(finding: Finding) {
-    const title = finding.title.trim();
-    return this.said(finding, `${/[.!?…:]$/.test(title) ? title : `${title}.`} ${finding.detail.trim()}`);
+    return this.said(finding, `${ended(finding.title.trim())} ${finding.detail.trim()}`);
   }
   private dueDay(finding: Finding) {
     const due = finding.dueAt ? Date.parse(finding.dueAt) : Number.NaN;
     return finding.day ?? (Number.isFinite(due) ? this.day(due) : null);
   }
-  /** What there is to say beside the findings. When the model only talks nonsense, that is what the groups were found to be about. */
+  /** What there is to say beside the findings. When the model has no readable answer, that is what the groups were found to be about. */
   private async finish(notes: DigestGroup[], to: number, known: Planned[]): Promise<Digest> {
     if (!notes.length) return { same: [], replaced: [], groups: [] };
     try {
       return await this.digestModel.digest(notes, this.context(undefined, to), known.map(item => ({ id: knownId(item), day: item.day, children: item.children, text: item.text })));
     } catch (error) {
-      if (silent(error)) throw error;
+      if (await this.modelAway(error, to)) throw error;
       return { same: [], replaced: [], groups: notes.flatMap(({ overviews }, i) => { const summary = overviews.join(' ').trim(); return summary ? [{ group: i + 1, summary }] : []; }) };
     }
   }
@@ -202,8 +201,8 @@ export class FamilyService {
     if (messages.length > this.config.maxSummaryMessages) throw new ReplyError('Слишком много сообщений. Выберите более короткий период.');
     // What a parent was told from a message that has been edited or deleted since is forgotten,
     // and every message behind it is read again. Its new day may be ahead when the old one is over.
-    const { first, last } = daysAhead(this.config, to), agenda = this.store.agenda(chats);
-    const known = agenda.filter(item => !item.changed && item.day >= first), changed = agenda.filter(item => item.changed);
+    const { first } = daysAhead(this.config, to), agenda = this.store.agenda(chats);
+    const known = agenda.filter(item => item.changed ? !item.gone : item.day >= first), changed = agenda.filter(item => item.changed);
     const again = new Map(changed.flatMap(item => item.sources).flatMap(({ id }) => this.store.source(id, chats) ?? []).filter(m => m.text !== DELETED && !messages.some(({ id }) => id === m.id)).map(m => [m.id, m]));
     const found = new Map<string, Found>();
     const read: { id: string; note: DigestGroup }[] = [];
@@ -230,9 +229,9 @@ export class FamilyService {
         for (const finding of analysis.findings) {
           const id = `n${found.size + 1}`, day = this.dueDay(finding);
           // Whatever asks something of the family is told, unless its day is over: "until 22:00" is
-          // not at 20:00, and what parents report of a day is not done with when the day is. A
-          // question asks nothing yet.
-          const over = !!day && day < first && finding.basis !== 'report' && !(finding.dueAt && Date.parse(finding.dueAt) > to);
+          // not at 20:00, and something serious that parents report of a day is not done with when
+          // the day is. A question asks nothing yet.
+          const over = !!day && day < first && !(finding.basis === 'report' && finding.priority !== 'routine') && !(finding.dueAt && Date.parse(finding.dueAt) > to);
           const shown = finding.actionable && finding.basis !== 'question' && !over;
           found.set(id, { id, day, shown, text: this.inFull(finding), children: group.children, chats: [group.id],
             sources: chunk.filter(m => finding.sources.includes(m.id)).map(({ id, revision }) => ({ id, revision })) });
@@ -246,17 +245,17 @@ export class FamilyService {
     const standing = known.filter(item => item.chats.some(id => followed.includes(id)));
     const digest = await this.finish(notes, to, standing);
     const { told, kept } = settle(digest, [...found.values()].filter(f => f.chats.some(id => followed.includes(id))), standing);
-    const ahead = this.ahead([...told, ...kept], to), soon = (day: string | null) => !!day && day >= first && day <= last;
-    const plan: Plan = { today: this.day(to), add: told.flatMap(({ shown: _, day, ...item }) => day && day >= first ? [{ ...item, day }] : []),
-      drop: [...changed, ...standing.filter(item => !kept.includes(item))].map(item => item.id) };
+    const { rest, ...ahead } = this.ahead<Told | Planned>([...told, ...kept], to), news = told.filter(item => !item.again);
+    const plan: Plan = { today: this.day(to), add: told.flatMap(({ shown: _, again: __, day, ...item }) => day && day >= first ? [{ ...item, day }] : []),
+      drop: agenda.filter(item => item.changed || (standing.includes(item) && !kept.includes(item))).map(item => item.id) };
     const parts = digestParts({
       from: Math.min(from, messages[0]?.timestamp ?? from), to, timezone: this.config.timezone, empty: !messages.length, ...ahead,
       // Those with a day first, in the order of their days.
-      actions: told.filter(item => !soon(item.day)).sort((a, b) => (a.day ?? '9').localeCompare(b.day ?? '9')),
-      groups: digest.groups.flatMap(({ group, summary }) => { const note = notes[group - 1]; return note ? [{ group: note.group, children: note.children, summary }] : []; }),
+      actions: news.filter(item => rest.includes(item)).sort((a, b) => (a.day ?? '9').localeCompare(b.day ?? '9')),
+      groups: digest.groups.flatMap(({ group, summary }) => { const note = notes[group - 1]; return note ? [{ group: note.group, children: note.children, summary: short(summary) }] : []; }),
       attached: groups.filter(g => this.chatIds.includes(g.id)).map(g => this.attached(g, messages.filter(m => m.chat_id === g.id))).filter(a => a.videos + a.people + a.albums + a.images + a.documents + a.voices),
     });
-    return { text: plainText(parts), parts, messageCount: messages.length, from, to, due: ahead.days.length > 0 || told.length > 0, plan };
+    return { text: plainText(parts), parts, messageCount: messages.length, from, to, due: ahead.days.length > 0 || news.length > 0 || (again.size > 0 && digest.groups.length > 0), plan };
   }
   /** What the digest only mentions: videos and photos of people, which are not read, and what should have been and was not. */
   private attached({ name: group, children }: Group, messages: Message[]): Attached {

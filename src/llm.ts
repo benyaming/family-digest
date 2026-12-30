@@ -75,14 +75,15 @@ context.agenda, when present, is what the parents will be reminded of anyway. Us
 export class JsonModel implements Model {
   private tail: Promise<unknown> = Promise.resolve();
   constructor(private env: Pick<Env, 'llmApiKey' | 'llmBaseUrl' | 'llmModel' | 'llmJsonMode'> & Partial<Pick<Env, 'llmReasoningEffort'>>, private request: typeof fetch = fetch, private forDigests = false) {}
-  private async json<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, instruction: string, data: unknown): Promise<T> {
+  /** `patient` is for what nobody waits for by the minute. */
+  private async json<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, instruction: string, data: unknown, patient = false): Promise<T> {
     if (!this.env.llmModel) throw new Error('LLM_MODEL is not configured');
     const run = async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const response = await this.request(`${this.env.llmBaseUrl}/chat/completions`, {
-            // A long letter read with much reasoning took 142 seconds, and nobody waits for a digest by the minute.
-            method: 'POST', signal: AbortSignal.timeout(this.forDigests ? 300000 : 90000),
+            // A long letter read with much reasoning took 142 seconds.
+            method: 'POST', signal: AbortSignal.timeout(patient ? 300000 : 90000),
             headers: { 'content-type': 'application/json', ...(this.env.llmApiKey ? { authorization: `Bearer ${this.env.llmApiKey}` } : {}) },
             body: JSON.stringify({ model: this.env.llmModel,
               ...(this.env.llmReasoningEffort ? { reasoning_effort: this.env.llmReasoningEffort } : {}),
@@ -104,7 +105,7 @@ export class JsonModel implements Model {
           return schema.parse(parsed);
         } catch (e) {
           // New alerts wait while a digest is written, so one that waited that long is left for later.
-          if (attempt === 2 || (this.forDigests && e instanceof Error && e.name === 'TimeoutError')) throw e;
+          if (attempt === 2 || (patient && e instanceof Error && e.name === 'TimeoutError')) throw e;
           await delay(500 * (attempt + 1));
         }
       }
@@ -135,7 +136,7 @@ A told entry with basis "report" is a matter parents raised. When staff or an or
 Never pretend to read or hear an attachment without text. Only the overview may say its content is unavailable; it is not a finding.
 Extract durable class/teacher/activity facts as memory candidates, never infer a child's identity from a casual mention.
 Schema (all fields required): {"overview":"brief topic overview", "findings":[{"title":"short title","detail":"what parents need to know/do, include dates","priority":"routine|important|urgent","actionable":true,"confidence":0.95,"basis":"announcement|report|question","event":"known event id or null","changed":[],"change":null,"eventKey":"stable lowercase identity of this action: class/subject/date","dueAt":"ISO8601 timestamp with timezone offset or null",${this.forDigests ? '"day":"YYYY-MM-DD or null",' : ''}"sources":["message ID"]}],"memories":[{"key":"stable fact key","value":"durable fact","sources":["message ID"]}]}.
-Use empty arrays for no findings or no memory. Include routine topics in overview, actionable and significant topics in findings.${this.forDigests ? forEvening : ''}`, { context, earlier, messages, ...(later.length ? { later } : {}) });
+Use empty arrays for no findings or no memory. Include routine topics in overview, actionable and significant topics in findings.${this.forDigests ? forEvening : ''}`, { context, earlier, messages, ...(later.length ? { later } : {}) }, this.forDigests);
     // An invented ID beside a real one costs nothing: the claim still has its evidence. A
     // claim left with none is refused, along with the reply that made it.
     const evidence = [...earlier, ...messages, ...later];
@@ -150,12 +151,12 @@ Use empty arrays for no findings or no memory. Include routine topics in overvie
   async digest(groups: DigestGroup[], context: unknown, known: KnownItem[] = []) {
     return this.json(digestSchema, `Finish an evening digest for busy parents from the notes on several group chats, in the configured output language.
 Findings marked shown are printed in it as they are, each on a line of its own. known, when present, is what the parents were told before and are reminded of by themselves the evening before its day.
-same: findings, or a finding and a known thing, that are one and the same thing for the same child on the same day, noted more than once: their ids, and one text that tells everything all of them say, with what, when, where and what to bring. Leave out no amount, hour, link or thing to bring. Name days by weekday and date, never as today or tomorrow. Two things on one day are not the same, nor are two tasks of one post. When in doubt, leave them apart.
+same: findings and known things that are one and the same thing for the same child on the same day, noted more than once: a list of their ids. They are told in one item with everything each of them says, so join whatever is one test, meeting, payment or thing to bring, however differently it is worded. Two things on one day are not the same, nor are two tasks of one post.
 replaced: a known thing or a finding that does not stand as it was told because of a finding said later: its id, the id of the later finding as by, and how: "changed" when that gives it another day, hour, place or requirement, "called_off" when it is cancelled or put off with no new day. A finding that only repeats something or adds to it replaces nothing.
 groups: for each group with something worth knowing beyond the findings marked shown, its number and one to three sentences: what was announced, planned, decided, answered or shared, such as the programme of a month or material to practise with, with its link, and always what parents report about staff or conditions and what staff answered. Do not repeat what is shown. Leave out a group that has nothing else, and leave out chatter, open questions nobody answered, what concerns only other families, and that content was unavailable.
 Keep every date, time, place, amount and link exactly as noted. Add nothing that is not in the notes.
-Schema: {"same":[{"ids":["n1","k4"],"text":"text"}],"replaced":[{"id":"k2","by":"n3","how":"changed|called_off"}],"groups":[{"group":1,"summary":"text"}]}. Use empty arrays when there is nothing to say.`,
-      { context, groups: groups.map((g, i) => ({ number: i + 1, ...g })), ...(known.length ? { known } : {}) });
+Schema: {"same":[["n1","k4"]],"replaced":[{"id":"k2","by":"n3","how":"changed|called_off"}],"groups":[{"group":1,"summary":"text"}]}. Use empty arrays when there is nothing to say.`,
+      { context, groups: groups.map((g, i) => ({ number: i + 1, ...g })), ...(known.length ? { known } : {}) }, this.forDigests);
   }
   async answer(question: string, messages: Message[], context: unknown) {
     const result = await this.json(answerSchema, `Answer the parent's question from retrieved messages and confirmed family facts only.

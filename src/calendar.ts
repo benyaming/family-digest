@@ -46,7 +46,7 @@ export function daysAhead(c: Config, now: number): { first: string; last: string
   let last = dayAfter(today);
   const next = c.digests.map(({ cron }) => {
     let at = nextRun(cron, c.timezone, now);
-    // Three rest days in a row is the most there is, and a schedule may name fewer days than all.
+    // Holidays make up to five rest days in a row, and a schedule may name few days.
     for (let i = 0; i < 100 && isSkipped(c, at); i++) at = nextRun(cron, c.timezone, at);
     return at;
   }).sort((a, b) => a - b)[0];
