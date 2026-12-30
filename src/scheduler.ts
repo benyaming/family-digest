@@ -1,4 +1,4 @@
-import { isSkipped, lastRun, nextRun } from './calendar.js';
+import { dayOf, isSkipped, lastRun, nextRun } from './calendar.js';
 import type { FamilyService } from './service.js';
 
 /** How long a digest waits for a model that is away before what is due the next day is told without it. */
@@ -25,13 +25,6 @@ export class Scheduler {
         let state = store.get<{ signature: string; next: number; from: number; seen?: number; readUpTo?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
         if (state.signature !== signature) state = { ...state, signature, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
         const from = state.from || now - config.initialDigestHours * 3600000;
-        // What it would have covered goes into the next one.
-        if (now >= state.next && isSkipped(config, now)) state = { ...state, from, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
-        store.set(key, state);
-        if (now < state.next || now < state.retryAt) continue;
-        // WhatsApp may deliver a message days after it was said. What arrives after this digest
-        // belongs to the next one, whenever it was said, and so does an attachment read after it.
-        const seen = store.lastArrived(), readUpTo = store.lastRead(), next = nextRun(schedule.cron, config.timezone, now);
         // Told without the model when there is no digest to tell it in: once for every evening there
         // should have been one, for an outage may outlast the next.
         const slot = lastRun(schedule.cron, config.timezone, now);
@@ -39,8 +32,17 @@ export class Scheduler {
           const parts = this.service.reminders(now);
           if (parts.length) for (const recipient of this.service.recipients) store.enqueueRich(`reminders:${schedule.name}:${slot}`, recipient, parts, false, false, now);
         };
+        // What it would have covered goes into the next one. One that was due earlier this evening,
+        // before the rest days began, was the last to speak of them.
+        if (now >= state.next && isSkipped(config, now) && !isSkipped(config, state.next) && dayOf(state.next, config.timezone) === dayOf(now, config.timezone)) remind();
+        if (now >= state.next && isSkipped(config, now)) state = { ...state, from, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
+        store.set(key, state);
+        if (now < state.next || now < state.retryAt) continue;
+        // WhatsApp may deliver a message days after it was said. What arrives after this digest
+        // belongs to the next one, whenever it was said, and so does an attachment read after it.
+        const seen = store.lastArrived(), readUpTo = store.lastRead(), next = nextRun(schedule.cron, config.timezone, now);
         try {
-          const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo);
+          const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo, state.attempts + 1 >= config.maxDigestAttempts);
           store.transaction(() => {
             if (summary.messageCount || summary.due) for (const recipient of this.service.recipients) store.enqueueRich(`digest:${schedule.name}:${state.next}`, recipient, summary.parts, true, false, now);
             store.replan(summary.plan);
