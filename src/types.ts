@@ -39,6 +39,8 @@ export const findingSchema = z.object({
   changed: z.array(z.string().max(60)).max(10).catch(['unreadable']),
   change: z.string().max(1600).nullish().catch(UNREADABLE),
   basis: z.enum(['announcement', 'report', 'question']).catch('announcement'),
+  // The day it is on, which only the digest model is asked for. One that is no date is none.
+  day: z.string().refine(day => /^\d{4}-\d{2}-\d{2}$/.test(day) && new Date(`${day}T12:00:00Z`).toJSON()?.startsWith(day)).nullish().catch(null),
   sources,
 }).transform(finding => finding.change === UNREADABLE
   ? { ...finding, change: null, changed: [...finding.changed, 'unreadable'] }
@@ -51,10 +53,15 @@ export const analysisSchema = z.object({
 export type Analysis = z.infer<typeof analysisSchema>;
 export type Finding = z.infer<typeof findingSchema>;
 /** One group's share of a digest period: what its chunks were found to say. */
-export interface DigestGroup { group: string; children: string[]; overviews: string[]; findings: { title: string; detail: string; actionable: boolean; dueAt: string | null }[] }
+export interface DigestGroup { group: string; children: string[]; overviews: string[]; findings: { id: string; title: string; detail: string; day: string | null; shown: boolean }[] }
+/** Something parents are going to be reminded of, as the digest model is shown it. */
+export interface KnownItem { id: string; day: string; children: string[]; text: string }
+/** The entries that can be read. Without the others something is told twice, and that is better than no digest. */
+const readable = <T extends z.ZodTypeAny>(entry: T) => z.array(z.unknown()).catch([]).transform(list => list.slice(0, 40).flatMap((item): z.output<T>[] => { const read = entry.safeParse(item); return read.success ? [read.data] : []; }));
 export const digestSchema = z.object({
-  actions: z.array(z.object({ who: z.string().max(120).nullable(), text: z.string().min(1).max(500) })).max(40),
-  groups: z.array(z.object({ group: z.number().int(), summary: z.string().min(1).max(700) })).max(40),
+  same: readable(z.object({ ids: z.array(z.string().max(40)).max(40), text: z.string().min(1).max(1600) })),
+  replaced: readable(z.object({ id: z.string().max(40), by: z.string().max(40), how: z.enum(['changed', 'called_off']) })),
+  groups: z.array(z.object({ group: z.number().int(), summary: z.string().min(1).max(900) })).max(40),
 });
 export type Digest = z.infer<typeof digestSchema>;
 /**
@@ -79,7 +86,8 @@ export interface Model {
    * `later`, said since the first of them and read by itself: it may have changed them or called them off.
    */
   analyze(messages: Message[], context: unknown, earlier?: Message[], later?: Message[]): Promise<Analysis>;
-  digest(groups: DigestGroup[], context: unknown): Promise<Digest>;
+  /** Findings marked shown, and `known`, are told by themselves; the digest says what is one and the same among them, and what else there is to know. */
+  digest(groups: DigestGroup[], context: unknown, known?: KnownItem[]): Promise<Digest>;
   answer(question: string, messages: Message[], context: unknown): Promise<Answer>;
   searchTerms(question: string): Promise<string[]>;
   extractFacts(comment: string, context: unknown): Promise<Facts>;

@@ -21,7 +21,8 @@ const store = new Store(join(env.dataDir, 'family.sqlite'));
 store.set('model:configured', !!env.llmModel);
 store.set('telegram:configured', !!env.telegramToken);
 const model = new JsonModel(env);
-const digestModel = env.digestModel || env.digestReasoningEffort ? new JsonModel({ ...env, llmModel: env.digestModel || env.llmModel, llmReasoningEffort: env.digestReasoningEffort }, fetch, true) : model;
+// Asked for other things than the model of the alerts, also when it is the same one.
+const digestModel = new JsonModel(env.digestModel || env.digestReasoningEffort ? { ...env, llmModel: env.digestModel || env.llmModel, llmReasoningEffort: env.digestReasoningEffort } : env, fetch, true);
 const service = new FamilyService(store, config, model, env.telegramChats, digestModel);
 const readers = [
   ...(env.visionModel ? [new AttachmentReader(service, 'image', new PictureModel(env, fetch, store.withheld), log), new AttachmentReader(service, 'document', new DocumentModel(new PictureModel(env, fetch, store.withheld)), log)] : []),

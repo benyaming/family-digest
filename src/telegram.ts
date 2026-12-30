@@ -4,7 +4,8 @@ import { Menu, escapeHtml, type Pending } from './menu.js';
 import type { DigestPart } from './digest.js';
 import { ReplyError } from './types.js';
 import type { Env } from './config.js';
-import { FamilyService, isQuiet } from './service.js';
+import { isQuiet } from './calendar.js';
+import { FamilyService } from './service.js';
 
 export interface TelegramUpdate {
   update_id: number;

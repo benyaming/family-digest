@@ -1,6 +1,7 @@
 import type { FamilyService } from './service.js';
 import type { Store } from './db.js';
-import { isQuiet, moment } from './service.js';
+import { isQuiet } from './calendar.js';
+import { moment } from './service.js';
 
 const MINUTE = 60000, HOUR = 60 * MINUTE;
 /** Reconnects are routine. A notice is for an outage somebody may have to look at. */

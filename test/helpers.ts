@@ -23,7 +23,7 @@ export const reachable = (down: () => boolean, model: Partial<Model> = {}): Part
   return { ...model, analyze: guard(model.analyze ?? (async () => ({ overview: '', memories: [], findings: [] }))), searchTerms: guard(async () => []) };
 };
 export const digest: Model['digest'] = async notes => ({
-  actions: notes.flatMap(n => n.findings.map(f => ({ who: null, text: `${f.title}: ${f.detail}` }))),
+  same: [], replaced: [],
   groups: notes.map((n, i) => ({ group: i + 1, summary: n.overviews.join(' ') })),
 });
 export function setup(overrides: Partial<Model> = {}, config = {}) {
