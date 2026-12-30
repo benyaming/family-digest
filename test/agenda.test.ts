@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { settle, type Found, type Planned } from '../src/agenda.js';
+import { settle, type Found, type Known, type Planned } from '../src/agenda.js';
 import { daysAhead, isRestDay } from '../src/calendar.js';
 import { validateConfig } from '../src/config.js';
 import { DELETED } from '../src/db.js';
@@ -10,9 +10,10 @@ import type { FamilyService } from '../src/service.js';
 import type { Digest, Model } from '../src/types.js';
 import { analysis, digest, fixture, group, now, reachable, setup } from './helpers.js';
 
-const found = (id: string, extra: Partial<Found> = {}): Found => ({ id, day: '2026-12-22', shown: true, children: ['Ребёнок'], text: `Дело ${id}`, chats: [group], said: 0, sources: [{ id: `s-${id}`, revision: 0 }], ...extra });
-const known = (id: number, extra: Partial<Planned> = {}): Planned => ({ id, day: '2026-12-22', children: ['Ребёнок'], text: `Известное ${id}`, chats: [group], sources: [{ id: `s-k${id}`, revision: 0 }], ...extra });
+const found = (id: string, extra: Partial<Found> = {}): Found => ({ id, day: '2026-12-22', shown: true, children: ['Ребёнок'], text: `Дело ${id}`, chats: [group], since: extra.said ?? 0, said: 0, sources: [{ id: `s-${id}`, revision: 0 }], ...extra });
+const known = (id: number, extra: Partial<Known> = {}): Known => ({ id, day: '2026-12-22', children: ['Ребёнок'], text: `Известное ${id}`, chats: [group], sources: [{ id: `s-k${id}`, revision: 0 }], ...extra });
 const nothing = { same: [], replaced: [] } as Pick<Digest, 'same' | 'replaced'>;
+const doubt = ' Новые сообщения могли это изменить, проверьте в группе.';
 const texts = (items: { text: string }[]) => items.map(item => item.text);
 
 test('a shown finding the model says nothing about is told in its own words, and one not shown is not told', () => {
@@ -23,7 +24,7 @@ test('a shown finding the model says nothing about is told in its own words, and
 test('what is one and the same is told once, with every chat and source behind it', () => {
   const other = 'kindergarten@g.us';
   const { told } = settle({ ...nothing, same: [['n1', 'n2']] }, [found('n1'), found('n2', { chats: [other], shown: false, text: 'Дело n1, взять форму.' })], []);
-  assert.deepEqual(told, [{ day: '2026-12-22', shown: true, text: 'Дело n1, взять форму.', children: ['Ребёнок'], chats: [group, other], said: 0, sources: [{ id: 's-n1', revision: 0 }, { id: 's-n2', revision: 0 }] }]);
+  assert.deepEqual(told, [{ day: '2026-12-22', shown: true, text: 'Дело n1, взять форму.', children: ['Ребёнок'], chats: [group, other], sources: [{ id: 's-n1', revision: 0 }, { id: 's-n2', revision: 0 }] }]);
 });
 test('a finding without a day joined to a known thing takes its day, and replaces it', () => {
   const { told, kept } = settle({ ...nothing, same: [['n1', 'k1']] }, [found('n1', { day: null, shown: false })], [known(1), known(2)]);
@@ -99,9 +100,44 @@ test('the last word on a thing stands, however the reply puts it', () => {
   }
   // What was said before cannot call off what was said after it.
   assert.deepEqual(texts(settle({ ...nothing, replaced: [{ id: 'n2', by: 'n1', how: 'called_off' }] }, [found('n1', { said: 1 }), found('n2', { said: 2 })], []).told), ['Дело n1', 'Дело n2']);
-  // Nor is anything cut to say what was before.
-  const long = known(1, { text: 'Раз '.repeat(745).trim() });
-  assert.deepEqual(settle({ ...nothing, replaced: [{ ...first, how: 'called_off' }] }, [found('n1', { text: 'Отмена поездки в четверг, 24 декабря' })], [long]).kept, [long]);
+});
+test('what may have been said before or after stays, and says that it is not certain', () => {
+  const day = '2026-12-24', moved = '2026-12-27';
+  // The announcement was written before its change, and edited or added to after it.
+  const old = found('n1', { day, since: 1, said: 3 });
+  for (const [how, next] of [['changed', moved], ['changed', null], ['called_off', day], ['called_off', null]] as const) {
+    const { told, kept } = settle({ ...nothing, replaced: [{ id: 'n1', by: 'n2', how }] }, [old, found('n2', { day: next, said: 2, shown: false })], []);
+    assert.deepEqual(told.map(t => [t.text, t.day]), [['Дело n1.' + doubt, day], ['Дело n2', next]], how); assert.deepEqual(kept, []);
+  }
+  // Called off and back on, in messages of which nobody can say which was the last: whatever the
+  // reply makes of them, the day is kept.
+  const spans: [number, number][] = [[1, 1], [1, 3], [2, 2], [2, 4], [3, 3]], hows = ['changed', 'called_off'] as const;
+  for (const [s1, e1] of spans) for (const [s2, e2] of spans) for (const one of hows) for (const two of hows) for (const second of ['k1', 'n1']) for (const turn of [false, true]) for (const last of [day, null]) {
+    const replaced = [{ id: 'k1', by: 'n1', how: one }, { id: second, by: 'n2', how: two }], once = s1 === e2 && s2 === e1, sure = e1 <= s2 ? two : e2 <= s1 ? one : null;
+    const { told, kept } = settle({ ...nothing, replaced: turn ? replaced.reverse() : replaced }, [found('n1', { day, since: s1, said: e1 }), found('n2', { day: last, since: s2, said: e2 })], [known(1, { day })]);
+    const all = [...told, ...kept], about = JSON.stringify({ s1, e1, s2, e2, replaced, last });
+    for (const text of ['Дело n1', 'Дело n2', 'Известное 1']) assert.ok(all.some(item => item.text.includes(text)), about);
+    // On again, or not certainly off, while the reply puts one in the place of the other.
+    if (one !== two && !once && sure !== 'called_off') assert.ok(all.some(item => item.day === day), about);
+  }
+  // A message that comes days late does not undo what was said after it.
+  const late = settle({ ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'called_off' }] }, [found('n1', { day: null, said: 1 })], [known(1, { said: 2 })]);
+  assert.deepEqual([texts(late.told), texts(late.kept)], [['Дело n1'], ['Известное 1.' + doubt]]);
+  // What would not fit one message together is told apart, and nothing is cut. It says so once.
+  const long = known(1, { text: 'Раз '.repeat(745).trim() }), off = [found('n1', { day: null, text: 'Отмена поездки в четверг, 24 декабря' })];
+  const apart = settle({ ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'called_off' }] }, off, [long]);
+  assert.deepEqual([texts(apart.told), texts(apart.kept)], [['Отмена поездки в четверг, 24 декабря'], [long.text + '.' + doubt]]);
+  assert.deepEqual(settle({ ...nothing, unsure: true }, [], apart.kept).kept, apart.kept);
+});
+test('what is said of one note of a thing is said of every note of it', () => {
+  const day = '2026-12-24', moved = '2026-12-27';
+  for (const [how, next, left] of [['changed', moved, moved], ['called_off', null, null], ['called_off', day, null]] as const) for (const id of ['n1', 'k1']) {
+    const { told, kept } = settle({ same: [['k1', 'n1']], replaced: [{ id, by: 'n2', how }] }, [found('n1', { day, said: 1 }), found('n2', { day: next, said: 2 })], [known(1, { day }), known(2, { day })]);
+    assert.deepEqual([told.map(t => t.day), texts(kept)], [[left], ['Известное 2']], `${how} ${id}`);
+    for (const text of ['Дело n2', 'Дело n1', 'Известное 1']) assert.ok(told[0]!.text.includes(text));
+  }
+  // Notes of different days are not one thing, and what is said of one is not said of the other.
+  assert.deepEqual(texts(settle({ same: [['k1', 'n1']], replaced: [{ id: 'n1', by: 'n2', how: 'called_off' }] }, [found('n1', { day: moved, said: 1 }), found('n2', { day: null, said: 2 })], [known(1, { day })]).kept), ['Известное 1']);
 });
 test('what is for everybody stays so when one child\'s group says it too, or changes it', () => {
   const all = found('n1', { children: [] }), one = found('n2', { chats: ['class@g.us'] });
@@ -369,8 +405,17 @@ test('a digest whose last step has no readable answer or comes too late is tried
     await scheduler.tick(at(22, '18:10'));
     assert.equal(sent(service).length, 2);
     assert.match(sent(service)[1]!, /Завтра, среда, 23 декабря\n1\. Ребёнок: Концерт\. Подробности\. Новые сообщения могли это изменить, проверьте в группе\.[\s\S]*2\. Ребёнок: Собрание\. Подробности\.\n[\s\S]*Обзор\./);
-    assert.deepEqual(rows(service).map(row => row.text), ['Концерт. Подробности.', 'Собрание. Подробности.']); store.close();
+    assert.deepEqual(rows(service).map(row => row.text), ['Собрание. Подробности.' + doubt, 'Концерт. Подробности.' + doubt]); store.close();
   }
+});
+test('what a digest without its last step could not settle is not certain later either', async () => {
+  let broken = false;
+  const { service, store, scheduler } = await monday('2026-12-24 Экскурсия', { digest: async (notes, context) => { if (broken) throw new Error('bad reply'); return digest(notes, context); } });
+  broken = true; say(service, 'b', 'Экскурсия отменена', at(22));
+  for (const time of ['18:00', '18:05', '18:10']) await scheduler.tick(at(22, time));
+  broken = false; await scheduler.tick(at(23));
+  assert.match(sent(service).at(-1)!, /Завтра, четверг, 24 декабря\n1\. Ребёнок: Экскурсия\. Подробности\. Новые сообщения могли это изменить, проверьте в группе\./);
+  assert.equal(sent(service).at(-1)!.match(/могли это изменить/g)!.length, 1); store.close();
 });
 test('a cancellation is not lost when the last step fails once', async () => {
   let failures = 1;

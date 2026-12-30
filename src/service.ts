@@ -1,4 +1,4 @@
-import { ended, knownId, LONGEST, settle, type Found, type Plan, type Planned, type Told } from './agenda.js';
+import { doubted, ended, knownId, LONGEST, settle, type Found, type Plan, type Planned, type Told } from './agenda.js';
 import { dayOf, daysAhead, isQuiet } from './calendar.js';
 import { DELETED, hash, PEOPLE_PHOTO, Store } from './db.js';
 import type { Config, Group } from './config.js';
@@ -34,8 +34,6 @@ export function moment(c: Config, at: number): string {
 /** What a digest came to: its words, whether it has something to say without a new message, and what it leaves for later days. */
 interface Summary { text: string; parts: DigestPart[]; messageCount: number; from: number; to: number; due: boolean; plan: Plan }
 /** No answer at all, as opposed to a bad one. */
-/** What was told before, and may not be so any more. */
-const doubted = <T extends { text: string }>(item: T): T => ({ ...item, text: `${ended(item.text)} Новые сообщения могли это изменить, проверьте в группе.` });
 const silent = (error: unknown) => error instanceof ModelUnavailable || (error instanceof Error && error.name === 'TimeoutError');
 export class FamilyService {
   /** Whether a change to what was just told may be about to be read. */
@@ -239,7 +237,7 @@ export class FamilyService {
           const over = !!day && day < first && !(finding.basis === 'report' && finding.priority !== 'routine') && !(finding.dueAt && Date.parse(finding.dueAt) > to);
           const shown = finding.actionable && finding.basis !== 'question' && !over;
           const behind = chunk.filter(m => finding.sources.includes(m.id));
-          found.set(id, { id, day, shown, text: this.inFull(finding), children: group.children, chats: [group.id], said: Math.max(...behind.map(saidAt)), sources: behind.map(({ id, revision }) => ({ id, revision })) });
+          found.set(id, { id, day, shown, text: this.inFull(finding), children: group.children, chats: [group.id], since: Math.min(...behind.map(m => m.timestamp)), said: Math.max(...behind.map(saidAt)), sources: behind.map(({ id, revision }) => ({ id, revision })) });
           note.findings.push({ id, day, shown, title: finding.title, detail: finding.detail });
         }
       }
@@ -250,8 +248,10 @@ export class FamilyService {
     const standing = known.filter(item => item.chats.some(id => followed.includes(id)));
     const digest = await this.finish(notes, to, standing, last);
     const { told, kept } = settle(digest, [...found.values()].filter(f => f.chats.some(id => followed.includes(id))), standing);
-    const { rest, ...ahead } = this.ahead<Told | Planned>([...told, ...(digest.unsure ? kept.map(doubted) : kept)], to), news = told.filter(item => !item.again);
-    const plan: Plan = { today: this.day(to), add: told.flatMap(({ shown: _, again: __, said: ___, day, ...item }) => day && day >= first ? [{ ...item, day }] : []),
+    const { rest, ...ahead } = this.ahead<Told | Planned>([...told, ...kept], to), news = told.filter(item => !item.again);
+    // What has come into doubt is written anew, for whoever is reminded of it later has to know.
+    // Tonight the new things are told side by side, a trip and that it is off. Later one is alone.
+    const plan: Plan = { today: this.day(to), add: [...told.flatMap(({ shown: _, again: __, day, ...item }) => day && day >= first ? [{ ...(digest.unsure ? doubted(item) : item), day }] : []), ...kept.filter(item => !agenda.some(known => known === item))],
       drop: agenda.filter(item => item.changed || (standing.includes(item) && !kept.includes(item))).map(item => item.id) };
     const parts = digestParts({
       from: Math.min(from, messages[0]?.timestamp ?? from), to, timezone: this.config.timezone, empty: !messages.length, ...ahead,

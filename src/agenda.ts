@@ -5,9 +5,15 @@ export interface Source { id: string; revision: number }
 /** What parents were told of that has a day of its own. It is kept until then, to remind them the evening before. */
 export interface Planned { id: number; day: string; children: string[]; text: string; chats: string[]; sources: Source[] }
 /** A finding a digest is written from. A shown one asks something of the family, and is told whatever the model makes of the rest. */
-export interface Found extends Omit<Planned, 'id' | 'day'> { id: string; day: string | null; shown: boolean; said: number }
+export interface Found extends Omit<Planned, 'id' | 'day'> {
+  id: string; day: string | null; shown: boolean;
+  /** When the first message behind it was written, and when the last was written or edited. */
+  since: number; said: number;
+}
+/** An item as it is on the agenda: whether a message behind it has been edited or deleted since, and when the last was written. */
+export type Known = Planned & { changed?: boolean; said?: number };
 /** `again` is what earlier digests have told more than once, made one: it is reminded of, and is no news. */
-export type Told = Omit<Found, 'id'> & { again?: true };
+export type Told = Omit<Found, 'id' | 'since' | 'said'> & { again?: true };
 /** What a digest does to the agenda once it is sent. Whatever was before `today` is over. */
 export interface Plan { today: string; add: Omit<Planned, 'id'>[]; drop: number[] }
 
@@ -17,6 +23,9 @@ export const knownId = (item: Pick<Planned, 'id'>) => `k${item.id}`;
 export const ended = (text: string) => /[.!?…:]$/.test(text) ? text : `${text}.`;
 /** One item of a digest has to fit one message, which no real one comes near. What would not is told apart. */
 export const LONGEST = 3000;
+const DOUBT = 'Новые сообщения могли это изменить, проверьте в группе.';
+/** What was told before, and may not be so any more. */
+export const doubted = <T extends { text: string }>(item: T): T => item.text.endsWith(DOUBT) ? item : { ...item, text: `${ended(item.text)} ${DOUBT}` };
 /** Two sets of children with nobody in common. A group nobody is assigned to speaks to everyone. */
 const strangers = (a: string[], b: string[]) => a.length > 0 && b.length > 0 && !a.some(child => b.includes(child));
 /** Whether one speaks to everybody the other was for. A chat always does of what it told, whoever it is assigned to by now. */
@@ -43,31 +52,47 @@ function together(texts: string[]) {
  * lost by either, and whatever it leaves out is told and reminded of as it was found: a repeat is
  * an annoyance, and a test nobody was told of is not. What a `changed` item says is not so any
  * more, so it only explains what was made of its messages since.
+ *
+ * Nothing is taken off the agenda unless it is certain: what may have been moved or called off
+ * stays on it, and says so from then on.
  */
-export function settle(digest: Pick<Digest, 'same' | 'replaced'>, found: Found[], known: (Planned & { changed?: boolean })[]): { told: Told[]; kept: Planned[] } {
+export function settle(digest: Pick<Digest, 'same' | 'replaced'> & { unsure?: boolean }, found: Found[], known: Known[]): { told: Told[]; kept: Planned[] } {
   const findings = new Map(found.map(f => [f.id, { ...f }])), planned = new Map(known.map(k => [knownId(k), k]));
-  // What now stands in the place of what, and what of it is off.
-  const heirs = new Map<string, string>(), off = new Set<string>();
+  // What now stands in the place of what, what of it is off, and what may be so or not.
+  const heirs = new Map<string, string>(), off = new Set<string>(), doubts = new Set(digest.unsure ? planned.keys() : []);
   const heir = (id: string): string => { const next = heirs.get(id); return next ? heir(next) : id; };
-  const said = (id: string) => findings.get(id)?.said ?? 0;
+  const since = (id: string) => findings.get(id)?.since ?? 0;
+  // What is said of one of several notes of a thing is said of them all: a parent repeats what is
+  // on the agenda, and then the teacher moves it.
+  const day = (id: string) => (planned.get(id) ?? findings.get(id))?.day;
+  const alike = (id: string) => digest.same.filter(ids => ids.includes(id)).flat().filter(other => !day(other) || !day(id) || day(other) === day(id));
+  const links = digest.replaced.flatMap(link => [...new Set([link.id, ...alike(link.id)])].filter(id => id !== link.by).map(id => ({ ...link, id })));
   // Both may have been said since the last digest, the trip in one group and its new day in
   // another. The last word stands, in whatever order the reply puts them: moved and then called
   // off, or called off and then on again.
-  for (const { id, by, how } of [...digest.replaced].sort((a, b) => said(a.by) - said(b.by))) {
-    const old = heir(id), before = planned.get(old) ?? findings.get(old), after = findings.get(heir(by));
-    if (!before || !after || before === after || said(old) > after.said || !speaksFor(after, before)) continue;
+  for (const { id, by, how } of links.sort((a, b) => since(a.by) - since(b.by))) {
+    const old = heir(id), was = planned.get(old), before = was ?? findings.get(old), after = findings.get(heir(by));
+    if (!before || !after || before === after || after.said < since(old) || !speaksFor(after, before)) continue;
+    after.shown = true;
     // "It is on Tuesday" says nothing of the form and the money, which are still to be brought.
     const text = `${ended(after.text)} Раньше сообщали: ${before.text}`;
-    if (text.length > LONGEST) continue;
+    // An edit, or one more message about it, may have come after what replaces it, and nobody can
+    // tell by the time whether it only mended a word. Then both are told, and the old one is not
+    // taken for certain. So it is when they do not fit together.
+    if ((was?.changed ? 0 : before.said ?? 0) > after.since || text.length > LONGEST) { doubts.add(old); continue; }
     heirs.set(old, after.id);
-    if (how === 'called_off' && (!after.day || after.day === before.day)) off.add(after.id);
-    Object.assign(after, behind([before, after]), { day: after.day ?? before.day, shown: true, text });
+    if (how === 'called_off' && after.id === by && (!after.day || after.day === before.day)) off.add(after.id);
+    Object.assign(after, behind([before, after]), { day: after.day ?? before.day, text });
   }
   // That a trip is off is told once, and nobody is reminded of it on the day it was to be.
-  for (const id of off) findings.get(id)!.day = null;
+  for (const id of off) if (!doubts.has(id)) findings.get(id)!.day = null;
+  for (const id of doubts) {
+    const finding = findings.get(id), item = planned.get(id);
+    if (finding) findings.set(id, doubted(finding)); else if (item) planned.set(id, doubted(item));
+  }
   const told: Told[] = [];
   for (const ids of digest.same) {
-    const own = [...new Set(ids.map(heir))].filter(id => !heirs.has(id) && (findings.has(id) || (planned.has(id) && !planned.get(id)!.changed)));
+    const own = [...new Set(ids)].filter(id => !heirs.has(id) && (findings.has(id) || (planned.has(id) && !planned.get(id)!.changed)));
     const items = own.map(id => findings.get(id) ?? { ...planned.get(id)!, shown: true });
     const days = union(items.map(item => item.day ? [item.day] : []));
     // One occurrence has one day, and one child's test is not another's.
@@ -76,8 +101,8 @@ export function settle(digest: Pick<Digest, 'same' | 'replaced'>, found: Found[]
     const text = together(items.map(item => item.text));
     if (text.length > LONGEST) continue;
     for (const id of own) heirs.set(id, 'told');
-    told.push({ day: days[0] ?? null, shown: items.some(item => item.shown), text, said: Math.max(...own.map(said)), ...behind(items), ...(own.some(id => findings.has(id)) ? {} : { again: true }) });
+    told.push({ day: days[0] ?? null, shown: items.some(item => item.shown), text, ...behind(items), ...(own.some(id => findings.has(id)) ? {} : { again: true }) });
   }
-  for (const [id, { id: _, ...finding }] of findings) if (!heirs.has(id)) told.push(finding);
-  return { told: told.filter(item => item.shown), kept: known.filter(k => !k.changed && !heirs.has(knownId(k))) };
+  for (const [id, { id: _, since: __, said: ___, ...finding }] of findings) if (!heirs.has(id)) told.push(finding);
+  return { told: told.filter(item => item.shown), kept: known.filter(k => !k.changed && !heirs.has(knownId(k))).map(k => planned.get(knownId(k))!) };
 }

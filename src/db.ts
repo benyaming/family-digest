@@ -363,14 +363,15 @@ export class Store {
    * not call off a test. It is changed when a message behind it says something else by now, and
    * gone when nobody says it any more.
    */
-  agenda(chats: string[]): (Planned & { changed: boolean; gone: boolean })[] {
-    const message = this.db.prepare('SELECT text,revision FROM messages WHERE id=?');
+  agenda(chats: string[]): (Planned & { changed: boolean; gone: boolean; said: number })[] {
+    const message = this.db.prepare('SELECT text,revision,timestamp,edited_at FROM messages WHERE id=?');
     return this.db.prepare('SELECT * FROM agenda ORDER BY day,id').all().map(row => {
       const sources = JSON.parse(String(row.sources)) as Source[];
-      const now = sources.map(source => ({ source, message: message.get(source.id) as { text: string; revision: number } | undefined }));
+      const now = sources.map(source => ({ source, message: message.get(source.id) as Pick<Message, 'text' | 'revision' | 'timestamp' | 'edited_at'> | undefined }));
       return { id: Number(row.id), day: String(row.day), text: String(row.text), children: JSON.parse(String(row.children)) as string[], chats: JSON.parse(String(row.chats)) as string[], sources,
         changed: now.some(({ source, message }) => message && message.revision !== source.revision),
-        gone: now.length > 0 && now.every(({ message }) => message?.text === DELETED) };
+        gone: now.length > 0 && now.every(({ message }) => message?.text === DELETED),
+        said: Math.max(0, ...now.map(({ message }) => message ? saidAt(message) : 0)) };
     }).filter(item => item.chats.some(id => chats.includes(id)));
   }
   replan({ today, add, drop }: Plan) {
