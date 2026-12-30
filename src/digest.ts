@@ -1,11 +1,16 @@
 import { DateTime } from 'luxon';
+import { dayAfter, EVENING } from './calendar.js';
 import { escapeHtml } from './menu.js';
 
 /** What was sent in a group beside text, and not told: how many of each kind. Albums are documents of nothing but photos of people. */
 export interface Attached { group: string; children: string[]; videos: number; people: number; albums: number; images: number; documents: number; voices: number }
-export interface DigestView {
+export interface Action { children: string[]; text: string }
+/** What is on the days that come before the next digest, a list for each. `today` is empty for what is read on another day than it was written. */
+export interface Ahead { today: string | null; days: { day: string; actions: Action[] }[] }
+export interface DigestView extends Ahead {
   from: number; to: number; timezone: string; empty: boolean;
-  actions: { who: string | null; text: string }[];
+  /** What is to be done later than that, or on no day in particular. */
+  actions: Action[];
   groups: { group: string; children: string[]; summary: string }[];
   attached: Attached[];
 }
@@ -67,10 +72,9 @@ function prose(text: string): Piece {
 export function period(from: number, to: number, timezone: string): string {
   const at = (ms: number) => DateTime.fromMillis(ms, { zone: timezone }).setLocale('ru');
   const start = at(from), end = at(to);
-  const evening = 18;
-  if (end.hour >= evening && to - from > 20 * 3600000) {
+  if (end.hour >= EVENING && to - from > 20 * 3600000) {
     // What was said after one digest, in the evening, belongs to the day of the next.
-    const first = start.hour >= evening ? start.plus({ days: 1 }) : start;
+    const first = start.hour >= EVENING ? start.plus({ days: 1 }) : start;
     if (first.hasSame(end, 'day')) return end.toFormat('cccc, d MMMM');
     return first.hasSame(end, 'month') ? `${first.day}–${end.toFormat('d MMMM')}` : `${first.toFormat('d MMMM')} – ${end.toFormat('d MMMM')}`;
   }
@@ -97,15 +101,31 @@ const named = (g: { group: string; children: string[] }): Piece => {
   return who ? { html: `<b>${escapeHtml(who)}</b> · ${escapeHtml(group)}`, plain: `${who} · ${group}` } : { html: `<b>${escapeHtml(group)}</b>`, plain: group };
 };
 const heading = (text: string): Block => ({ html: `<h3>${text}</h3>`, plain: `\n${text}`, opens: true });
-function blocks(v: DigestView): Block[] {
-  const title = `Сводка за ${period(v.from, v.to, v.timezone)}`, out: Block[] = [{ html: `<h2>${title}</h2>`, plain: title }];
-  const note = v.empty ? 'За этот период в сохранённой истории сообщений нет.' : !v.actions.length && !v.groups.length ? 'Ничего важного.' : '';
-  if (note) out.push({ html: `<p>${note}</p>`, plain: note });
-  if (v.actions.length) out.push(heading('Сделать'));
-  for (const [i, action] of v.actions.entries()) {
-    const who = action.who ? isolate(action.who) : '', text = prose(action.text);
-    out.push({ item: i + 1, html: `<li>${line(`${who ? `<b>${escapeHtml(who)}:</b> ` : ''}${text.html}`)}</li>`, plain: line(`${i + 1}. ${who ? `${who}: ` : ''}${text.plain}`) });
+/** "Завтра, четверг, 31 декабря", and "Воскресенье, 3 января" for a day further ahead. */
+function dayName(day: string, today: string | null): string {
+  const name = DateTime.fromISO(day, { zone: 'utc' }).setLocale('ru').toFormat('cccc, d MMMM');
+  return today === day ? `Сегодня, ${name}` : today && dayAfter(today) === day ? `Завтра, ${name}` : name[0]!.toLocaleUpperCase('ru') + name.slice(1);
+}
+/** Lists under headings, counted through. */
+function lists(titled: { title: string; actions: Action[] }[]): Block[] {
+  const out: Block[] = [];
+  let item = 0;
+  for (const { title, actions } of titled) {
+    if (actions.length) out.push(heading(title));
+    for (const action of actions) {
+      const who = names(action.children), text = prose(action.text);
+      out.push({ item: ++item, html: `<li>${line(`${who ? `<b>${escapeHtml(who)}:</b> ` : ''}${text.html}`)}</li>`, plain: line(`${item}. ${who ? `${who}: ` : ''}${text.plain}`) });
+    }
   }
+  return out;
+}
+const headed = (text: string): Block => ({ html: `<h2>${text}</h2>`, plain: text });
+const paragraph = (text: string): Block => ({ html: `<p>${text}</p>`, plain: text });
+const dated = (v: Ahead) => v.days.map(({ day, actions }) => ({ title: dayName(day, v.today), actions }));
+function blocks(v: DigestView): Block[] {
+  const out = [headed(`Сводка за ${period(v.from, v.to, v.timezone)}`)], todo = lists([...dated(v), { title: 'Сделать', actions: v.actions }]);
+  if (!todo.length && !v.groups.length) out.push(paragraph(v.empty ? 'За этот период в сохранённой истории сообщений нет.' : 'Ничего важного.'));
+  out.push(...todo);
   if (v.groups.length) out.push(heading('В группах'));
   for (const group of v.groups) {
     const name = named(group), text = prose(group.summary);
@@ -122,10 +142,14 @@ function blocks(v: DigestView): Block[] {
  * The digest as messages, cut between blocks. Each is short enough for its plain text to be one
  * ordinary message of 4096 characters, which is far below what a rich one may hold.
  */
-export function digestParts(view: DigestView, maxLength = 3800): DigestPart[] {
+export const digestParts = (view: DigestView, maxLength = 3800) => cut(blocks(view), maxLength);
+/** What is due soon, when there is no digest to tell it in. */
+export const reminderParts = (ahead: Ahead) => cut([headed('Напоминание'),
+  paragraph('Сводка не готова, и новые сообщения ещё не прочитаны: что-то могло измениться.'), ...lists(dated(ahead))]);
+function cut(all: Block[], maxLength = 3800): DigestPart[] {
   const messages: Block[][] = [[]];
   let length = 0;
-  for (const block of blocks(view)) {
+  for (const block of all) {
     if (messages.at(-1)!.length && length + block.plain.length > maxLength) {
       // A heading goes with what it is about.
       const heading = messages.at(-1)!.at(-1)!.opens ? messages.at(-1)!.splice(-1) : [];

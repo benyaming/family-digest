@@ -15,8 +15,9 @@ import { closeSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
+import { isQuiet } from '../src/calendar.js';
 import { loadConfig } from '../src/config.js';
-import { FamilyService, isQuiet } from '../src/service.js';
+import { FamilyService } from '../src/service.js';
 import type { Analysis, Message } from '../src/types.js';
 
 const [historyPath, outPath, fromText, toText, flag] = process.argv.slice(2);
@@ -30,7 +31,7 @@ closeSync(openSync(outPath, 'wx'));
 const history = new DatabaseSync(historyPath, { readOnly: true });
 const store = new Store(outPath);
 const { LLM_BASE_URL = '', LLM_API_KEY = '', LLM_MODEL = '', LLM_JSON_MODE, LLM_REASONING_EFFORT } = process.env;
-const model = new JsonModel({ llmBaseUrl: LLM_BASE_URL.replace(/\/$/, ''), llmApiKey: LLM_API_KEY, llmModel: LLM_MODEL, llmJsonMode: LLM_JSON_MODE !== 'false', llmReasoningEffort: LLM_REASONING_EFFORT });
+const model = new JsonModel({ llmBaseUrl: LLM_BASE_URL.replace(/\/$/, ''), llmApiKey: LLM_API_KEY, llmModel: LLM_MODEL, llmJsonMode: LLM_JSON_MODE !== 'false', llmReasoningEffort: LLM_REASONING_EFFORT }, fetch, flag === '--digest');
 const config = loadConfig();
 const service = new FamilyService(store, config, model, ['parent']);
 

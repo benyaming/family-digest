@@ -1,17 +1,8 @@
-import { CronExpressionParser } from 'cron-parser';
-import { isQuiet, type FamilyService } from './service.js';
-// The days of Yom Tov as they are kept in Israel, by their civil date.
-const YOM_TOV = new Set(['1 Tishri', '2 Tishri', '10 Tishri', '15 Tishri', '22 Tishri', '15 Nisan', '21 Nisan', '6 Sivan']);
-const hebrewDate = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'long' });
-/** Whether a day is Shabbat or Yom Tov, or the day before one. */
-export function isRestDay(at: number, timezone: string) {
-  // Noon of the civil date in UTC, so that the next day is 24 hours later whatever the clocks do.
-  const noon = Date.parse(`${new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(at)}T12:00:00Z`);
-  return [noon, noon + 86400000].some(day => new Date(day).getUTCDay() === 6 || YOM_TOV.has(hebrewDate.format(day)));
-}
-export function nextRun(cron: string, timezone: string, after: number) {
-  return CronExpressionParser.parse(cron, { tz: timezone, currentDate: new Date(after) }).next().getTime();
-}
+import { dayOf, isSkipped, lastRun, nextRun } from './calendar.js';
+import type { FamilyService } from './service.js';
+
+/** How long a digest waits for a model that is away before what is due the next day is told without it. */
+const REMIND_AFTER = 3600000;
 export class Scheduler {
   private running = false;
   constructor(private service: FamilyService) {
@@ -34,30 +25,38 @@ export class Scheduler {
         let state = store.get<{ signature: string; next: number; from: number; seen?: number; readUpTo?: number; retryAt: number; attempts: number }>(key, { signature, next: nextRun(schedule.cron, config.timezone, now), from: 0, retryAt: 0, attempts: 0 });
         if (state.signature !== signature) state = { ...state, signature, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
         const from = state.from || now - config.initialDigestHours * 3600000;
-        if (now >= state.next && config.skipRestDays) {
-          // One written in quiet hours is sent when they end, and that may be on a rest day.
-          let sent = now;
-          while (isQuiet(config, sent)) sent += 900000;
-          // What it would have covered goes into the next one.
-          if (isRestDay(sent, config.timezone)) state = { ...state, from, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
-        }
+        // Told without the model when there is no digest to tell it in: once for every evening there
+        // should have been one, for an outage may outlast the next.
+        const slot = lastRun(schedule.cron, config.timezone, now);
+        const remind = () => {
+          const parts = this.service.reminders(now);
+          if (parts.length) for (const recipient of this.service.recipients) store.enqueueRich(`reminders:${schedule.name}:${slot}`, recipient, parts, false, false, now);
+        };
+        // What it would have covered goes into the next one. One that was due earlier this evening,
+        // before the rest days began, was the last to speak of them.
+        if (now >= state.next && isSkipped(config, now) && !isSkipped(config, state.next) && dayOf(state.next, config.timezone) === dayOf(now, config.timezone)) remind();
+        if (now >= state.next && isSkipped(config, now)) state = { ...state, from, next: nextRun(schedule.cron, config.timezone, now), retryAt: 0, attempts: 0 };
         store.set(key, state);
         if (now < state.next || now < state.retryAt) continue;
         // WhatsApp may deliver a message days after it was said. What arrives after this digest
         // belongs to the next one, whenever it was said, and so does an attachment read after it.
         const seen = store.lastArrived(), readUpTo = store.lastRead(), next = nextRun(schedule.cron, config.timezone, now);
         try {
-          const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo);
+          const summary = await this.service.summarize(from, now, undefined, state.seen, state.readUpTo, state.attempts + 1 >= config.maxDigestAttempts);
           store.transaction(() => {
-            if (summary.messageCount) for (const recipient of this.service.recipients) store.enqueueRich(`digest:${schedule.name}:${state.next}`, recipient, summary.parts, true, false, now);
+            if (summary.messageCount || summary.due) for (const recipient of this.service.recipients) store.enqueueRich(`digest:${schedule.name}:${state.next}`, recipient, summary.parts, true, false, now);
+            store.replan(summary.plan);
             store.set(key, { signature, next, from: now, seen, readUpTo, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, null);
           });
         } catch (error) {
           if (await this.service.modelAway(error, now)) {
             // The model is at fault and not the period, so it is not given up.
-            store.set(key, { ...state, from, retryAt: now + 900000 });
-            store.set(`${key}:error`, 'The model is unavailable; the digest waits for it.');
+            store.transaction(() => {
+              if (now >= slot + REMIND_AFTER) remind();
+              store.set(key, { ...state, from, retryAt: now + 900000 });
+              store.set(`${key}:error`, 'The model is unavailable; the digest waits for it.');
+            });
             continue;
           }
           const attempts = (state.attempts || 0) + 1;
@@ -75,6 +74,8 @@ export class Scheduler {
             store.set(key, { signature, next, from: now, seen, readUpTo, retryAt: 0, attempts: 0 });
             store.set(`${key}:error`, `Digest failed ${attempts} time(s); the period was skipped to keep later digests running. Check model configuration and message limits.`);
             for (const recipient of this.service.recipients) store.enqueue(`digest-skipped:${schedule.name}:${state.next}`, recipient, notice, false, false, now);
+            remind();
+            store.replan(this.service.unread());
           });
         }
       }

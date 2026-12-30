@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { Store, splitText } from '../src/db.js';
 import { JsonModel } from '../src/llm.js';
 import { findingSchema, ModelUnavailable, type Analysis, type Finding, type Message } from '../src/types.js';
-import { chunkMessages, isQuiet, type FamilyService } from '../src/service.js';
+import { chunkMessages, type FamilyService } from '../src/service.js';
+import { isQuiet } from '../src/calendar.js';
 import { parseExport } from '../src/import.js';
 import { loadConfig } from '../src/config.js';
 import { DEFAULT_CONNECTION_CONFIG } from '@whiskeysockets/baileys';
@@ -942,7 +943,7 @@ test('the digest lists actions and groups without message ids, and counts only u
   const { service, store } = setup();
   service.ingest([fixture('a', { historical: true })]);
   const plain = (await service.summarize(now - 3600000, now)).text;
-  assert.match(plain, /Сделать\n1\. Подготовиться к экскурсии/);
+  assert.match(plain, /Завтра, вторник, 8 сентября\n1\. Ребёнок: Подготовиться к экскурсии\./);
   assert.match(plain, /В группах\n• Ребёнок · Класс: Завтра экскурсия\./);
   assert.doesNotMatch(plain, /📎/);
   service.ingest([fixture('photo', { historical: true, kind: 'image' }), fixture('voice', { historical: true, kind: 'audio' })]);
@@ -1139,7 +1140,7 @@ test('a group turned off while a digest is being written is not sent again', asy
         if (messages[0]!.chat_id === second) service.setGroups(service.groups.filter(g => !off.includes(g.id)));
         return { overview: 'Обзор', memories: [], findings: [] };
       },
-      digest: async groups => { digested = groups.map(g => g.group); return { actions: [], groups: [{ group: 1, summary: 'Итог.' }] }; },
+      digest: async groups => { digested = groups.map(g => g.group); return { same: [], replaced: [], groups: [{ group: 1, summary: 'Итог.' }] }; },
     }, { ...twoChildren, chunkCharacters: 4000 });
     service.ingest([fixture('a', { timestamp: now - 50000 }), fixture('b', { chatId: second, timestamp: now - 40000, text: 'א'.repeat(6000) })]);
     const { text } = await service.summarize(now - 3600000, now);

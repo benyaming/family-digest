@@ -7,7 +7,7 @@ import { Scheduler } from '../src/scheduler.js';
 import { fixture, group, now, setup } from './helpers.js';
 
 const timezone = 'Asia/Jerusalem';
-const view = (extra: Partial<DigestView> = {}): DigestView => ({ from: Date.parse('2026-12-23T20:00:00+02:00'), to: Date.parse('2026-12-24T20:01:00+02:00'), timezone, empty: false, actions: [], groups: [], attached: [], ...extra });
+const view = (extra: Partial<DigestView> = {}): DigestView => ({ from: Date.parse('2026-12-23T20:00:00+02:00'), to: Date.parse('2026-12-24T20:01:00+02:00'), timezone, empty: false, today: '2026-12-24', days: [], actions: [], groups: [], attached: [], ...extra });
 const none = { videos: 0, people: 0, albums: 0, images: 0, documents: 0, voices: 0 };
 const one = (v: DigestView) => { const parts = digestParts(v); assert.equal(parts.length, 1); return parts[0]!; };
 
@@ -22,7 +22,7 @@ test('a digest is named by the days it tells about', () => {
 });
 test('every paragraph with Hebrew starts from the left, and a name keeps its own order', () => {
   for (const name of ['הורי גן 26-27', '26-27 הורי גן', '"גן" (שמש)', '(3) גן "שמש"']) {
-    const { html, plain } = one(view({ actions: [{ who: null, text: `Записаться: קייטנה` }], groups: [{ group: name, children: [], summary: `שלום сказали всем.` }], attached: [{ ...none, group: name, children: ['Ребёнок/ילד'], videos: 1 }] }));
+    const { html, plain } = one(view({ actions: [{ children: [], text: `Записаться: קייטנה` }], groups: [{ group: name, children: [], summary: `שלום сказали всем.` }], attached: [{ ...none, group: name, children: ['Ребёнок/ילד'], videos: 1 }] }));
     const escaped = name;
     assert.ok(html.includes(`<summary>\u200e<b>\u2068${escaped}\u2069</b></summary><p>\u200e\u2068שלום\u2069 сказали`), html);
     assert.ok(html.includes(`<b>Ребёнок</b> · \u2068${escaped}\u2069 — 1 видео`), html);
@@ -30,7 +30,7 @@ test('every paragraph with Hebrew starts from the left, and a name keeps its own
   }
 });
 test('a date inside Hebrew words stands out without breaking them up', () => {
-  const { html } = one(view({ actions: [{ who: null, text: 'Прийти на «מסיבה 24.12 בגן».' }] }));
+  const { html } = one(view({ actions: [{ children: [], text: 'Прийти на «מסיבה 24.12 בגן».' }] }));
   assert.ok(html.includes('«\u2068מסיבה <b>24.12</b> בגן\u2069»'), html);
 });
 test('marks of direction in a name cannot turn the text around it', () => {
@@ -40,17 +40,17 @@ test('marks of direction in a name cannot turn the text around it', () => {
 });
 test('what a model or a chat wrote never becomes markup', () => {
   const evil = '</p><a href="https://evil.example">x</a> & <b>';
-  const { html } = one(view({ actions: [{ who: evil, text: evil }], groups: [{ group: evil, children: [evil], summary: evil }], attached: [{ ...none, group: evil, children: [], voices: 1 }] }));
+  const { html } = one(view({ actions: [{ children: [evil], text: evil }], groups: [{ group: evil, children: [evil], summary: evil }], attached: [{ ...none, group: evil, children: [], voices: 1 }] }));
   const tags = new Set([...html.matchAll(/<\/?([a-z0-9]+)/g)].map(tag => tag[1]));
   assert.deepEqual([...tags].sort(), ['a', 'b', 'details', 'h2', 'h3', 'hr', 'li', 'ol', 'p', 'summary']);
   assert.equal(html.split('<p>').length, html.split('</p>').length);
   for (const [, href] of html.matchAll(/<a href="([^"]*)"/g)) assert.equal(new URL(href!).origin, 'https://evil.example');
 });
 test('dates and times stand out, and a link is named by the site it leads to', () => {
-  const { html, plain } = one(view({ actions: [{ who: 'Ребёнок', text: `До 28 декабря, 17:00–18:30 или 3.1.2027 заплатить 20.10 ₪ и записаться (https://bank.example@www.site.example/a?b='1'&c=2).` }] }));
+  const { html, plain } = one(view({ actions: [{ children: ['Ребёнок'], text: `До 28 декабря, 17:00–18:30 или 3.1.2027 заплатить 20.10 ₪ и записаться (https://bank.example@www.site.example/a?b='1'&c=2).` }] }));
   assert.deepEqual([...html.matchAll(/<b>([^<]*)<\/b>/g)].map(found => found[1]), ['Ребёнок:', '28 декабря', '17:00–18:30', '3.1.2027']);
   assert.match(html, /<a href="https:\/\/bank\.example@www\.site\.example\/a\?b=%271%27&amp;c=2">site\.example<\/a>/);
-  const links = (text: string) => [...one(view({ actions: [{ who: null, text }] })).html.matchAll(/href="([^"]*)"/g)].map(found => found[1]);
+  const links = (text: string) => [...one(view({ actions: [{ children: [], text }] })).html.matchAll(/href="([^"]*)"/g)].map(found => found[1]);
   assert.deepEqual(links('Форма “https://forms.example/ABC”, лагерь (https://site.example/Camp_(2026)).'), ['https://forms.example/ABC', 'https://site.example/Camp_(2026)']);
   assert.match(plain, /https:\/\/bank\.example@www\.site\.example\/a\?b=/, 'the plain text keeps the whole address');
 });
@@ -62,7 +62,7 @@ test('videos and photos of people are mentioned, and only the rest was not read'
   assert.equal(attachedLine({ ...about, ...none, people: 1, voices: 1 }), '1 фото с людьми; не прочитано: 1 голосовое');
 });
 test('a long digest is cut between blocks, and its list goes on counting', () => {
-  const actions = Array.from({ length: 40 }, (_, i) => ({ who: null, text: `Дело ${i + 1} ${'слово '.repeat(60)}` }));
+  const actions = Array.from({ length: 40 }, (_, i) => ({ children: [], text: `Дело ${i + 1} ${'слово '.repeat(60)}` }));
   const parts = digestParts(view({ actions, groups: [{ group: 'Класс', children: [], summary: 'Итог.' }] }));
   assert.ok(parts.length > 2);
   for (const { plain } of parts) assert.ok(plain.length <= 4096);
@@ -75,12 +75,12 @@ test('a long digest is cut between blocks, and its list goes on counting', () =>
   }
   assert.match(plainText(parts), /40\. Дело 40/);
   for (let words = 1; words < 90; words++) {
-    const cut = digestParts(view({ actions: [{ who: null, text: 'слово '.repeat(words) }], groups: [{ group: 'Класс', children: [], summary: 'Итог '.repeat(20) }], attached: [{ ...none, group: 'Класс', children: [], videos: 1 }] }), 400);
+    const cut = digestParts(view({ actions: [{ children: [], text: 'слово '.repeat(words) }], groups: [{ group: 'Класс', children: [], summary: 'Итог '.repeat(20) }], attached: [{ ...none, group: 'Класс', children: [], videos: 1 }] }), 400);
     for (const { html } of cut) assert.doesNotMatch(html, /(<\/h3>|<hr\/>)$/);
   }
 });
 test('people are counted by group, and a quiet day says so', async () => {
-  const { service, store } = setup({ digest: async () => ({ actions: [], groups: [] }) });
+  const { service, store } = setup({ analyze: async () => ({ overview: '', memories: [], findings: [] }), digest: async () => ({ same: [], replaced: [], groups: [] }) });
   service.ingest([fixture('photo', { kind: 'image', attachment: '{}' }), fixture('album', { kind: 'document', attachment: '{}' }), fixture('clip', { kind: 'video' }), fixture('voice', { kind: 'audio' })]);
   for (const m of store.messages(0, now, [group])) if (['photo', 'album'].includes(m.external_id)) assert.ok(store.finishAttachment(m.id, 'people'));
   service.ingest([fixture('gone', { kind: 'video' })]);

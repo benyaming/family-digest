@@ -13,7 +13,8 @@ import { hash } from '../src/db.js';
 // Buttons address a group or a child by identity, never by position in a rendered list.
 const id = (value: string) => hash(value).slice(0, 12);
 import { WhatsApp } from '../src/whatsapp.js';
-import { isRestDay, Scheduler, nextRun } from '../src/scheduler.js';
+import { Scheduler } from '../src/scheduler.js';
+import { isRestDay, nextRun } from '../src/calendar.js';
 import { JsonModel, MAX_MODEL_LIST, MAX_MODEL_RESPONSE_BYTES } from '../src/llm.js';
 import { validateConfig } from '../src/config.js';
 import { FamilyService } from '../src/service.js';

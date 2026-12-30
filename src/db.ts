@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import type { Plan, Planned, Source } from './agenda.js';
 import { saidAt, type AttachmentState, type FamilyEvent, type IncomingMessage, type Memory, type Message } from './types.js';
 
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -98,6 +99,9 @@ export class Store {
         basis TEXT NOT NULL, urgent INTEGER NOT NULL, due_at INTEGER, said_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_updated ON events(updated_at);
+      CREATE TABLE IF NOT EXISTS agenda (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, children TEXT NOT NULL, text TEXT NOT NULL, chats TEXT NOT NULL, sources TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, text TEXT NOT NULL, silent INTEGER NOT NULL,
         urgent INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL DEFAULT 0,
@@ -352,6 +356,29 @@ export class Store {
   withdraw(eventId: number, chatId: string): { urgent: boolean } | undefined {
     const rows = this.db.prepare('DELETE FROM outbox WHERE event_id=? AND chat_id=? AND sent_at IS NULL RETURNING urgent').all(eventId, chatId);
     return rows.length ? { urgent: rows.some(row => !!row.urgent) } : undefined;
+  }
+  /**
+   * What parents were told of that has a day, soonest first, with what was on the days since the
+   * last digest. It stands for as long as one of its groups is followed, for turning one off does
+   * not call off a test. It is changed when a message behind it says something else by now, and
+   * gone when nobody says it any more.
+   */
+  agenda(chats: string[]): (Planned & { changed: boolean; gone: boolean; said: number })[] {
+    const message = this.db.prepare('SELECT text,revision,timestamp,edited_at FROM messages WHERE id=?');
+    return this.db.prepare('SELECT * FROM agenda ORDER BY day,id').all().map(row => {
+      const sources = JSON.parse(String(row.sources)) as Source[];
+      const now = sources.map(source => ({ source, message: message.get(source.id) as Pick<Message, 'text' | 'revision' | 'timestamp' | 'edited_at'> | undefined }));
+      return { id: Number(row.id), day: String(row.day), text: String(row.text), children: JSON.parse(String(row.children)) as string[], chats: JSON.parse(String(row.chats)) as string[], sources,
+        changed: now.some(({ source, message }) => message && message.revision !== source.revision),
+        gone: now.length > 0 && now.every(({ message }) => message?.text === DELETED),
+        said: Math.max(0, ...now.map(({ message }) => message ? saidAt(message) : 0)) };
+    }).filter(item => item.chats.some(id => chats.includes(id)));
+  }
+  replan({ today, add, drop }: Plan) {
+    if (today) this.db.prepare('DELETE FROM agenda WHERE day<?').run(today);
+    for (const id of drop) this.db.prepare('DELETE FROM agenda WHERE id=?').run(id);
+    for (const item of add) this.db.prepare('INSERT INTO agenda(day,children,text,chats,sources) VALUES(?,?,?,?,?)')
+      .run(item.day, JSON.stringify(item.children), item.text, JSON.stringify(item.chats), JSON.stringify(item.sources));
   }
   forget(key: string) { return this.db.prepare('DELETE FROM memory WHERE key=?').run(key).changes; }
   enqueue(key: string, chatId: string, text: string, silent = false, urgent = false, now = Date.now(), parseMode?: string, eventId?: number) {
