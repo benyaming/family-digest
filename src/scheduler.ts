@@ -75,6 +75,7 @@ export class Scheduler {
             store.set(`${key}:error`, `Digest failed ${attempts} time(s); the period was skipped to keep later digests running. Check model configuration and message limits.`);
             for (const recipient of this.service.recipients) store.enqueue(`digest-skipped:${schedule.name}:${state.next}`, recipient, notice, false, false, now);
             remind();
+            store.replan(this.service.unread());
           });
         }
       }

@@ -150,12 +150,34 @@ test('what an edited message said before explains what it says now, and is not t
   assert.deepEqual(texts(settle({ ...nothing, same: [['n1', 'k1']] }, [found('n1')], [edited]).told), ['Дело n1']);
   assert.deepEqual(texts(settle({ ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'called_off' }] }, [found('n1', { shown: false })], [edited]).told), ['Дело n1. Раньше сообщали: Известное 1']);
 });
-test('a change for one child leaves what both were told, unless it comes from the chat that told it', () => {
-  const both = known(1, { children: ['Ребёнок', 'Другой ребёнок'] }), off = { ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'called_off' as const }] };
-  assert.deepEqual(settle(off, [found('n1', { chats: ['class@g.us'] })], [both]).kept, [both]);
-  assert.deepEqual(settle(off, [found('n1')], [both]).kept, []);
-  // The chat was assigned to a child only after it had told everybody.
-  assert.deepEqual(settle(off, [found('n1')], [known(1, { children: [] })]).kept, []);
+test('a change for one child leaves what both were told, and says so, unless it comes from the chat that told it', () => {
+  const both = known(1, { children: ['Ребёнок', 'Другой ребёнок'] }), school = 'school@g.us', klass = 'class@g.us';
+  for (const how of ['changed', 'called_off'] as const) {
+    const change = { ...nothing, replaced: [{ id: 'k1', by: 'n1', how }] };
+    for (const [item, chats] of [[both, [klass]], [{ ...both, chats: [school, klass] }, [klass]], [{ ...both, children: [] }, [klass]]] as const) {
+      const { told, kept } = settle(change, [found('n1', { chats: [...chats], shown: false })], [item]);
+      assert.deepEqual([texts(told), texts(kept)], [['Дело n1'], ['Известное 1.' + doubt]], how);
+    }
+    // The chat was assigned to a child only after it had told everybody.
+    for (const item of [both, known(1, { children: [] })]) assert.deepEqual(settle(change, [found('n1')], [item]).kept, []);
+    // One of the chats that told the same children speaks for them.
+    assert.deepEqual(settle(change, [found('n1', { chats: [klass] })], [known(1, { chats: [school, klass] })]).kept, []);
+  }
+});
+test('one change of two days leaves each on its own', () => {
+  const [one, two, later] = ['2026-12-24', '2026-12-25', '2026-12-27'], known2 = [known(1, { day: one }), known(2, { day: two })];
+  const all = (how: 'changed' | 'called_off') => ['k1', 'k2'].map(id => ({ id, by: 'n1', how }));
+  for (const turn of [false, true]) {
+    const by = (how: 'changed' | 'called_off', day: string | null) => {
+      const { told, kept } = settle({ ...nothing, replaced: turn ? all(how).reverse() : all(how) }, [found('n1', { day })], known2);
+      return [told.map(t => t.day), kept.map(k => [k.day, k.text.endsWith(doubt)])];
+    };
+    assert.deepEqual(by('changed', one), [[one], [[two, true]]]);
+    assert.deepEqual(by('changed', null), [[null], [[one, true], [two, true]]]);
+    // Both moved to one day, or both off, is another thing.
+    assert.deepEqual(by('changed', later), [[later], []]);
+    for (const day of [one, null]) assert.deepEqual(by('called_off', day), [[null], []]);
+  }
 });
 test('nothing is replaced by what is unknown, or for other children', () => {
   const cases: [string, string, Partial<Found>][] = [['k1', 'n9', {}], ['k9', 'n1', {}], ['n1', 'n1', {}], ['k1', 'n1', { children: ['Другой ребёнок'], chats: ['class@g.us'] }]];
@@ -300,6 +322,23 @@ test('a digest that is given up sends its notice and what is due', async () => {
   assert.equal(sent(service).length, 3);
   assert.match(sent(service)[1]!, /не сформирована/);
   assert.match(sent(service)[2]!, /^Напоминание[\s\S]*Концерт/); store.close();
+});
+test('what stood when a period was given up is not certain any more', async () => {
+  let broken = false;
+  const { service, store, scheduler } = await monday('2026-12-24 Экскурсия', { analyze: async (messages, context) => { if (broken) throw new Error('bad reply'); return analyze(messages, context); } }, { maxDigestAttempts: 2 });
+  broken = true; say(service, 'b', 'Экскурсия отменена', at(22));
+  await scheduler.tick(at(22)); await scheduler.tick(at(22, '18:05'));
+  broken = false; await scheduler.tick(at(23));
+  assert.match(sent(service).at(-1)!, /Завтра, четверг, 24 декабря\n1\. Ребёнок: Экскурсия\. Подробности\. Новые сообщения могли это изменить, проверьте в группе\./);
+  assert.equal(rows(service).length, 1); store.close();
+});
+test('a period given up does not lose what an edit has moved meanwhile', async () => {
+  let broken = false;
+  const { service, store, scheduler } = await monday('2026-12-22 Экскурсия', { analyze: async (messages, context) => { if (broken) throw new Error('bad reply'); return analyze(messages, context); } }, { maxDigestAttempts: 1 });
+  store.edit(group, 'a', '2026-12-25 Экскурсия', at(21, '18:02'));
+  broken = true; for (const day of [22, 23]) await scheduler.tick(at(day));
+  broken = false; await scheduler.tick(at(24));
+  assert.match(sent(service).at(-1)!, /Завтра, пятница, 25 декабря\n1\. Ребёнок: Экскурсия/); store.close();
 });
 test('a digest asked for by hand shows what is due and leaves the agenda as it was', async () => {
   const { service, store } = await monday('2026-12-23 Концерт');

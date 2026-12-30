@@ -175,6 +175,14 @@ export class FamilyService {
     const ahead = this.ahead(this.store.agenda(this.chatIds).filter(item => !item.gone).map(item => item.changed ? doubted(item) : item), now);
     return ahead.days.length ? reminderParts(ahead) : [];
   }
+  /**
+   * What a period that nobody will read any more leaves of the agenda: any of it may have been
+   * changed there. What is over stays too, for an edit may have moved it to a day still ahead.
+   */
+  unread(): Plan {
+    const standing = this.store.agenda(this.chatIds).filter(item => !item.changed && doubted(item) !== item);
+    return { drop: standing.map(item => item.id), add: standing.map(doubted) };
+  }
   /** The finding in full, as it is printed in a digest and repeated the evening before its day. */
   private inFull(finding: Finding) {
     return this.said(finding, `${ended(finding.title.trim())} ${finding.detail.trim()}`);

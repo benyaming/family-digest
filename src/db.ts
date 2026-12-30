@@ -375,7 +375,7 @@ export class Store {
     }).filter(item => item.chats.some(id => chats.includes(id)));
   }
   replan({ today, add, drop }: Plan) {
-    this.db.prepare('DELETE FROM agenda WHERE day<?').run(today);
+    if (today) this.db.prepare('DELETE FROM agenda WHERE day<?').run(today);
     for (const id of drop) this.db.prepare('DELETE FROM agenda WHERE id=?').run(id);
     for (const item of add) this.db.prepare('INSERT INTO agenda(day,children,text,chats,sources) VALUES(?,?,?,?,?)')
       .run(item.day, JSON.stringify(item.children), item.text, JSON.stringify(item.chats), JSON.stringify(item.sources));

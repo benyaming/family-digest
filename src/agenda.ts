@@ -14,8 +14,8 @@ export interface Found extends Omit<Planned, 'id' | 'day'> {
 export type Known = Planned & { changed?: boolean; said?: number };
 /** `again` is what earlier digests have told more than once, made one: it is reminded of, and is no news. */
 export type Told = Omit<Found, 'id' | 'since' | 'said'> & { again?: true };
-/** What a digest does to the agenda once it is sent. Whatever was before `today` is over. */
-export interface Plan { today: string; add: Omit<Planned, 'id'>[]; drop: number[] }
+/** What a digest does to the agenda once it is sent. Whatever was before `today` is over; without it nothing is. */
+export interface Plan { today?: string; add: Omit<Planned, 'id'>[]; drop: number[] }
 
 /** The id the digest model knows an item of the agenda by. */
 export const knownId = (item: Pick<Planned, 'id'>) => `k${item.id}`;
@@ -28,9 +28,12 @@ const DOUBT = 'Новые сообщения могли это изменить,
 export const doubted = <T extends { text: string }>(item: T): T => item.text.endsWith(DOUBT) ? item : { ...item, text: `${ended(item.text)} ${DOUBT}` };
 /** Two sets of children with nobody in common. A group nobody is assigned to speaks to everyone. */
 const strangers = (a: string[], b: string[]) => a.length > 0 && b.length > 0 && !a.some(child => b.includes(child));
-/** Whether one speaks to everybody the other was for. A chat always does of what it told, whoever it is assigned to by now. */
+/**
+ * Whether one speaks to everybody the other was for. A chat always does of what it alone told,
+ * whoever it is assigned to by now. A class that repeated what the school said speaks for itself.
+ */
 const speaksFor = (one: Pick<Planned, 'children' | 'chats'>, other: Pick<Planned, 'children' | 'chats'>) =>
-  one.chats.some(id => other.chats.includes(id)) || !one.children.length || (other.children.length > 0 && other.children.every(child => one.children.includes(child)));
+  other.chats.every(id => one.chats.includes(id)) || !one.children.length || (other.children.length > 0 && other.children.every(child => one.children.includes(child)));
 const union = <T>(lists: T[][]) => [...new Set(lists.flat())];
 /** Everybody and everything behind several items. */
 const behind = (items: Pick<Planned, 'children' | 'chats' | 'sources'>[]) => ({ children: items.some(item => !item.children.length) ? [] : union(items.map(item => item.children)), chats: union(items.map(item => item.chats)),
@@ -67,19 +70,30 @@ export function settle(digest: Pick<Digest, 'same' | 'replaced'> & { unsure?: bo
   const day = (id: string) => (planned.get(id) ?? findings.get(id))?.day;
   const alike = (id: string) => digest.same.filter(ids => ids.includes(id)).flat().filter(other => !day(other) || !day(id) || day(other) === day(id));
   const links = digest.replaced.flatMap(link => [...new Set([link.id, ...alike(link.id)])].filter(id => id !== link.by).map(id => ({ ...link, id })));
+  // "The bus is at 7:30 on Thursday and Friday" has one day and changes two: only what is on that
+  // day is put into it, and the other keeps its own.
+  const elsewhere = ({ id, by }: { id: string; by: string }) => {
+    const days = new Set(links.filter(link => link.by === by && link.how === 'changed').map(link => day(link.id)).filter(Boolean)), to = day(by);
+    return days.size > 1 && (!to || days.has(to)) && !!day(id) && day(id) !== to;
+  };
+  const apart = new Set(links.filter(link => link.how === 'changed' && elsewhere(link)));
   // Both may have been said since the last digest, the trip in one group and its new day in
   // another. The last word stands, in whatever order the reply puts them: moved and then called
   // off, or called off and then on again.
-  for (const { id, by, how } of links.sort((a, b) => since(a.by) - since(b.by))) {
+  for (const link of links.sort((a, b) => since(a.by) - since(b.by))) {
+    const { id, by, how } = link;
     const old = heir(id), was = planned.get(old), before = was ?? findings.get(old), after = findings.get(heir(by));
-    if (!before || !after || before === after || after.said < since(old) || !speaksFor(after, before)) continue;
+    if (!before || !after || before === after || after.said < since(old)) continue;
+    const all = speaksFor(after, before);
+    if (!all && strangers(after.children, before.children)) continue;
     after.shown = true;
     // "It is on Tuesday" says nothing of the form and the money, which are still to be brought.
     const text = `${ended(after.text)} Раньше сообщали: ${before.text}`;
     // An edit, or one more message about it, may have come after what replaces it, and nobody can
     // tell by the time whether it only mended a word. Then both are told, and the old one is not
-    // taken for certain. So it is when they do not fit together.
-    if ((was?.changed ? 0 : before.said ?? 0) > after.since || text.length > LONGEST) { doubts.add(old); continue; }
+    // taken for certain. So it is when the change is for some of its children or one of its days,
+    // and when they do not fit together.
+    if (!all || apart.has(link) || (was?.changed ? 0 : before.said ?? 0) > after.since || text.length > LONGEST) { doubts.add(old); continue; }
     heirs.set(old, after.id);
     if (how === 'called_off' && after.id === by && (!after.day || after.day === before.day)) off.add(after.id);
     Object.assign(after, behind([before, after]), { day: after.day ?? before.day, text });
