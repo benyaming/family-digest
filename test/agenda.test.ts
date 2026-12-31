@@ -23,18 +23,18 @@ test('a shown finding the model says nothing about is told in its own words, and
 });
 test('what is one and the same is told once, with every chat and source behind it', () => {
   const other = 'kindergarten@g.us';
-  const { told } = settle({ ...nothing, same: [['n1', 'n2']] }, [found('n1'), found('n2', { chats: [other], shown: false, text: 'Дело n1, взять форму.' })], []);
+  const { told } = settle({ ...nothing, same: [{ ids: ['n1', 'n2'] }] }, [found('n1'), found('n2', { chats: [other], shown: false, text: 'Дело n1, взять форму.' })], []);
   assert.deepEqual(told, [{ day: '2026-12-22', shown: true, text: 'Дело n1, взять форму.', children: ['Ребёнок'], chats: [group, other], sources: [{ id: 's-n1', revision: 0 }, { id: 's-n2', revision: 0 }] }]);
 });
 test('a finding without a day joined to a known thing takes its day, and replaces it', () => {
-  const { told, kept } = settle({ ...nothing, same: [['n1', 'k1']] }, [found('n1', { day: null, shown: false })], [known(1), known(2)]);
+  const { told, kept } = settle({ ...nothing, same: [{ ids: ['n1', 'k1'] }] }, [found('n1', { day: null, shown: false })], [known(1), known(2)]);
   assert.deepEqual(told.map(t => [t.text, t.day, t.sources.map(s => s.id)]), [['Известное 1. Дело n1', '2026-12-22', ['s-n1', 's-k1']]]);
   assert.deepEqual(kept, [known(2)]);
 });
 test('things are not joined across days or children, nor on unknown or single ids', () => {
   const findings = [found('n1'), found('n2', { day: '2026-12-23' }), found('n3', { children: ['Другой ребёнок'] })], agenda = [known(1), known(2)];
   for (const ids of [['n1', 'n2'], ['n1', 'n3'], ['n1'], ['n1', 'n1'], ['n1', 'n9'], ['n8', 'n9']]) {
-    const { told, kept } = settle({ ...nothing, same: [ids] }, findings, agenda);
+    const { told, kept } = settle({ ...nothing, same: [{ ids }] }, findings, agenda);
     assert.deepEqual(texts(told), ['Дело n1', 'Дело n2', 'Дело n3'], ids.join());
     assert.deepEqual(kept, agenda, ids.join());
   }
@@ -47,9 +47,9 @@ test('what is changed or called off leaves the agenda, and the finding that says
   }
 });
 test('what was told twice before is reminded of once, and is not told as news', async () => {
-  const joined = settle({ ...nothing, same: [['k1', 'k2']] }, [], [known(1), known(2), known(3)]);
+  const joined = settle({ ...nothing, same: [{ ids: ['k1', 'k2'] }] }, [], [known(1), known(2), known(3)]);
   assert.deepEqual(joined.told.map(t => [t.text, t.again]), [['Известное 1. Известное 2', true]]); assert.deepEqual(joined.kept, [known(3)]);
-  const { service, store, scheduler } = await monday('2026-12-24 Концерт', { digest: async (notes, context, agenda = []) => ({ ...await digest(notes, context), same: agenda.length > 1 ? [agenda.map(item => item.id)] : [] }) });
+  const { service, store, scheduler } = await monday('2026-12-24 Концерт', { digest: async (notes, context, agenda = []) => ({ ...await digest(notes, context), same: agenda.length > 1 ? [{ ids: agenda.map(item => item.id) }] : [] }) });
   say(service, 'b', '2026-12-24 Концерт', at(22)); await scheduler.tick(at(22));
   assert.equal(rows(service).length, 2);
   say(service, 'c', 'Новости', at(22, '19:00')); await scheduler.tick(at(22, '19:00'));
@@ -59,7 +59,7 @@ test('what was told twice before is reminded of once, and is not told as news', 
   assert.equal(sent(service).at(-1)!.match(/Концерт/g)!.length, 1); store.close();
 });
 test('of several texts about one thing the fullest is told, and every sentence of the others that adds to it', () => {
-  const join = (...said: string[]) => texts(settle({ ...nothing, same: [said.map((_, i) => `n${i}`)] }, said.map((text, i) => found(`n${i}`, { text })), []).told);
+  const join = (...said: string[]) => texts(settle({ ...nothing, same: [{ ids: said.map((_, i) => `n${i}`) }] }, said.map((text, i) => found(`n${i}`, { text })), []).told);
   const sale = 'Ярмарка — пятница, 1 января. Можно дать мелкие деньги, до 10 шекелей.';
   assert.deepEqual(join('Ярмарка — пятница, 1 января.', sale), [sale], 'nothing new');
   assert.deepEqual(join('Повторить до стр. 30.', 'Контрольная 5 января, 30 вопросов, повторить всё.'), ['Контрольная 5 января, 30 вопросов, повторить всё. Повторить до стр. 30.']);
@@ -73,6 +73,40 @@ test('of several texts about one thing the fullest is told, and every sentence o
   // What would not fit one message together is told apart, and nothing is cut.
   const long = ['Раз '.repeat(400).trim(), 'Два '.repeat(400).trim()];
   assert.deepEqual(join(...long), long);
+});
+test('of several texts about one thing the one written for them all is told, with whatever it has lost', () => {
+  const join = (written: string | undefined, ...said: string[]) => texts(settle({ ...nothing, same: [{ ids: said.map((_, i) => `n${i}`), text: written }] }, said.map((text, i) => found(`n${i}`, { text })), []).told);
+  const school = 'Ярмарка поделок — среда, 13 января. Можно купить бумажный фонарь с лентой (6₪), брелок (8₪) или открытку (5₪). Лимит — до 20₪ на ученика; рекомендуют принести мелкие деньги. Всё без упаковки, кроме открытки.';
+  const parents = 'Школьная ярмарка поделок — среда, 13 января. В школе Ребёнок сможет купить бумажный фонарь (6₪), брелок (8₪), открытку (5₪). Лимит — до 20₪; рекомендуется дать мелкие деньги. Все без упаковки, кроме открытки.\nСо слов родителей.';
+  const once = 'Ярмарка поделок в школе — среда, 13 января. Бумажный фонарь с лентой (6₪), брелок (8₪), открытка (5₪). Лимит — до 20₪ на ученика, дать мелкие деньги. Всё без упаковки, кроме открытки.';
+  assert.deepEqual(join(once, school, parents), [once], 'two wordings of one fair are one text');
+  // Something to bring, an amount, a day, a link or a "no" that is not in it is told after it.
+  const trip = 'Экскурсия — вторник, 5 января. Сбор в 8:00.';
+  for (const lost of ['Взять форму с подписью.', 'Приходить к 7:45.', 'Сдать 200 шекелей.', 'Записаться по ссылке https://example.org/form.', 'Сбор не у школы.', 'Собрание в понедельник.', 'Экскурсия, взять бутылку воды и кепку.', 'Сдать деньги наличными.'])
+    assert.deepEqual(join(trip, trip, `${trip} ${lost}`), [`${trip} ${lost}`], lost);
+  assert.deepEqual(join(`${trip} Взять бутылку воды.`, trip, 'Взять бутылку воды и кепку.'), [`${trip} Взять бутылку воды. Взять бутылку воды и кепку.`]);
+  // The same link reads the same whatever stands after it.
+  const linked = 'Записаться до 5 января: https://example.org/form.';
+  assert.deepEqual(join('Записаться по https://example.org/form, до 5 января.', linked, 'Записаться (https://example.org/form) до 5 января.'), ['Записаться по https://example.org/form, до 5 января.']);
+  assert.deepEqual(join('Сдать форму: https://forms.gle/abcdef', 'Сдать форму: https://forms.gle/AbCdEf'.concat('.'), 'Сдать форму.'), ['Сдать форму: https://forms.gle/AbCdEf.'], 'an address in other letters is another one');
+  assert.deepEqual(join('Сдать форму: HTTPS://forms.gle/AbCdXX', 'Сдать форму: HTTPS://forms.gle/AbCdEf', 'Сдать форму.'), ['Сдать форму: HTTPS://forms.gle/AbCdEf']);
+  assert.deepEqual(join('Сдать 50 шекелей необязательно.', 'Необходимо сдать 50 шекелей.', 'Сдать 50 шекелей.'), ['Необходимо сдать 50 шекелей.']);
+  // What nobody said is not told: then it is made of their own words.
+  for (const wrong of ['Экскурсия — среда, 5 января. Сбор в 8:00.', 'Экскурсия — вторник, 5 января. Сбор в 8:30.', `${trip} Записаться: https://example.net/x`, `${trip} Не опаздывать.`, `${trip} Приходить необязательно.`])
+    assert.deepEqual(join(wrong, trip, 'Экскурсия — вторник, 5 января.'), [trip], wrong);
+  assert.deepEqual(join(undefined, trip, 'Экскурсия — вторник, 5 января.'), [trip]);
+  // That only parents say so is kept, and is not said of what the school announced too.
+  assert.deepEqual(join(trip, `${trip}\nСо слов родителей.`, `${trip}\nСо слов родителей.`), [`${trip} Со слов родителей.`]);
+});
+test('a text written for several is of no use once one of them says something else or is left out', () => {
+  const moved = settle({ same: [{ ids: ['n1', 'n2'], text: 'Общий текст.' }], replaced: [{ id: 'k1', by: 'n1', how: 'changed' }] }, [found('n1', { text: 'Сбор в школе.' }), found('n2', { text: 'Сбор в школе.' })], [known(1, { text: 'Сбор в парке.' })]);
+  assert.deepEqual(texts(moved.told), ['Сбор в школе. Раньше сообщали: Сбор в парке.']);
+  const absent = settle({ ...nothing, same: [{ ids: ['n1', 'n2', 'n9'], text: 'Общий текст.' }] }, [found('n1', { text: 'Сбор в школе.' }), found('n2', { text: 'Сбор в школе.' })], []);
+  assert.deepEqual(texts(absent.told), ['Сбор в школе.']);
+  // Yesterday's change still names the old place, and today's text may have taken that one.
+  const before = 'Сбор у главного входа. Раньше сообщали: Сбор у бокового входа.';
+  const later = settle({ ...nothing, same: [{ ids: ['k1', 'n1'], text: 'Сбор у бокового входа. Взять воду.' }] }, [found('n1', { text: 'Взять воду.' })], [known(1, { text: before })]);
+  assert.deepEqual(texts(later.told), [`${before} Взять воду.`]);
 });
 test('one finding replaces another of the same digest, and what is called off is not kept for its day', () => {
   const moved = settle({ ...nothing, replaced: [{ id: 'n1', by: 'n2', how: 'changed' }] }, [found('n1'), found('n2', { day: '2026-12-24' })], []);
@@ -132,22 +166,22 @@ test('what may have been said before or after stays, and says that it is not cer
 test('what is said of one note of a thing is said of every note of it', () => {
   const day = '2026-12-24', moved = '2026-12-27';
   for (const [how, next, left] of [['changed', moved, moved], ['called_off', null, null], ['called_off', day, null]] as const) for (const id of ['n1', 'k1']) {
-    const { told, kept } = settle({ same: [['k1', 'n1']], replaced: [{ id, by: 'n2', how }] }, [found('n1', { day, said: 1 }), found('n2', { day: next, said: 2 })], [known(1, { day }), known(2, { day })]);
+    const { told, kept } = settle({ same: [{ ids: ['k1', 'n1'] }], replaced: [{ id, by: 'n2', how }] }, [found('n1', { day, said: 1 }), found('n2', { day: next, said: 2 })], [known(1, { day }), known(2, { day })]);
     assert.deepEqual([told.map(t => t.day), texts(kept)], [[left], ['Известное 2']], `${how} ${id}`);
     for (const text of ['Дело n2', 'Дело n1', 'Известное 1']) assert.ok(told[0]!.text.includes(text));
   }
   // Notes of different days are not one thing, and what is said of one is not said of the other.
-  assert.deepEqual(texts(settle({ same: [['k1', 'n1']], replaced: [{ id: 'n1', by: 'n2', how: 'called_off' }] }, [found('n1', { day: moved, said: 1 }), found('n2', { day: null, said: 2 })], [known(1, { day })]).kept), ['Известное 1']);
+  assert.deepEqual(texts(settle({ same: [{ ids: ['k1', 'n1'] }], replaced: [{ id: 'n1', by: 'n2', how: 'called_off' }] }, [found('n1', { day: moved, said: 1 }), found('n2', { day: null, said: 2 })], [known(1, { day })]).kept), ['Известное 1']);
 });
 test('what is for everybody stays so when one child\'s group says it too, or changes it', () => {
   const all = found('n1', { children: [] }), one = found('n2', { chats: ['class@g.us'] });
-  assert.deepEqual(settle({ ...nothing, same: [['n1', 'n2']] }, [all, one], []).told.map(t => t.children), [[]]);
+  assert.deepEqual(settle({ ...nothing, same: [{ ids: ['n1', 'n2'] }] }, [all, one], []).told.map(t => t.children), [[]]);
   assert.deepEqual(settle({ ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'changed' }] }, [found('n1')], [known(1, { children: [] })]).told.map(t => t.children), [[]]);
 });
 test('what an edited message said before explains what it says now, and is not told as true', () => {
   const edited = { ...known(1), changed: true };
   assert.deepEqual(settle(nothing, [found('n1')], [edited]).kept, []);
-  assert.deepEqual(texts(settle({ ...nothing, same: [['n1', 'k1']] }, [found('n1')], [edited]).told), ['Дело n1']);
+  assert.deepEqual(texts(settle({ ...nothing, same: [{ ids: ['n1', 'k1'] }] }, [found('n1')], [edited]).told), ['Дело n1']);
   assert.deepEqual(texts(settle({ ...nothing, replaced: [{ id: 'k1', by: 'n1', how: 'called_off' }] }, [found('n1', { shown: false })], [edited]).told), ['Дело n1. Раньше сообщали: Известное 1']);
 });
 test('a change for one child leaves what both were told, and says so, unless it comes from the chat that told it', () => {
@@ -360,7 +394,7 @@ test('what is over is not a thing to do, but a deadline later that evening and w
 });
 test('a thing told in two groups stands while one of them is followed', async () => {
   const { service, store } = setup({ analyze, digest: async (notes, context) => ({
-    ...await digest(notes, context), same: [['n1', 'n2']] }) }, twoGroups);
+    ...await digest(notes, context), same: [{ ids: ['n1', 'n2'] }] }) }, twoGroups);
   const timer = new Scheduler(service);
   await timer.tick(at(21, '08:00'));
   say(service, 'a', '2026-12-23 Праздник', at(21));
@@ -424,6 +458,8 @@ test('one unreadable entry of a reply costs neither the others nor the digest', 
   const reply = { same: 'none', replaced: [{ id: 'k1', by: 'n1', how: 'postponed' }, { id: 'k2', by: 'n1', how: 'called_off' }, null], groups: [] };
   const model = new JsonModel({ llmBaseUrl: 'http://x', llmApiKey: '', llmModel: 'm', llmJsonMode: true }, (async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))) as typeof fetch, true);
   assert.deepEqual(await model.digest([], {}), { same: [], replaced: [{ id: 'k2', by: 'n1', how: 'called_off' }], groups: [] });
+  Object.assign(reply, { same: [['n1', 'n2'], { ids: ['n1', 'k1'], text: 5 }, { ids: ['n2', 'k2'], text: ' Концерт. ' }], replaced: [] });
+  assert.deepEqual((await model.digest([], {})).same, [{ ids: ['n1', 'n2'] }, { ids: ['n1', 'k1'], text: undefined }, { ids: ['n2', 'k2'], text: 'Концерт.' }]);
 });
 test('a digest that was waited for in vain is not asked for again at once, and an alert or a question is', async () => {
   for (const [forDigests, question, asked] of [[true, false, 1], [false, false, 3], [true, true, 3]] as const) {

@@ -59,7 +59,8 @@ export interface KnownItem { id: string; day: string; children: string[]; text: 
 /** The entries that can be read. Without the others something is told twice or not summed up, and that is better than no digest. */
 const readable = <T extends z.ZodTypeAny>(entry: T) => z.array(z.unknown()).transform(list => list.slice(0, 40).flatMap((item): z.output<T>[] => { const read = entry.safeParse(item); return read.success ? [read.data] : []; }));
 export const digestSchema = z.object({
-  same: readable(z.array(z.string().max(40)).max(40)).catch([]),
+  // A bare list of ids says all but the text.
+  same: readable(z.preprocess(entry => Array.isArray(entry) ? { ids: entry } : entry, z.object({ ids: z.array(z.string().max(40)).max(40), text: z.string().trim().min(1).max(3000).optional().catch(undefined) }))).catch([]),
   replaced: readable(z.object({ id: z.string().max(40), by: z.string().max(40), how: z.enum(['changed', 'called_off']) })).catch([]),
   groups: readable(z.object({ group: z.number().int(), summary: z.string().min(1) })),
 });
